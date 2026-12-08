@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+build/
+dist/
+*.dmg
+*.app/
+.DS_Store
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+.env*
+*.p12
+*.mobileprovision
+.mini-run/

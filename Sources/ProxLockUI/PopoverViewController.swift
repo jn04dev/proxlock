@@ -607,6 +607,19 @@ final class RssiMeterView: NSView {
     }
 }
 
+/// Tells a mouse drag from other changes, and reports when the drag ends.
+final class ThresholdSlider: NSSlider {
+    var isDragging = false
+    var onDragEnded: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        super.mouseDown(with: event) // tracks the drag and returns when the mouse is released
+        isDragging = false
+        onDragEnded?()
+    }
+}
+
 // MARK: - PopoverViewController
 
 @MainActor
@@ -621,6 +634,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     private let coordinator: any ProxLockPopoverCoordinating
 
     public var onPreferredContentSizeChanged: ((NSSize) -> Void)?
+    public var onSettingsExpandedChanged: ((Bool) -> Void)?
 
     let mainStack = NSStackView()
     private var headerStack: NSStackView?
@@ -650,9 +664,9 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     let scanButton = NSButton(frame: .zero)
     let forgetButton = NSButton(frame: .zero)
 
-    let lockSlider = NSSlider(value: -75, minValue: -95, maxValue: -50, target: nil, action: nil)
+    let lockSlider = ThresholdSlider(value: -75, minValue: -95, maxValue: -50, target: nil, action: nil)
     let lockValueLabel = NSTextField(labelWithString: "-75 dBm")
-    let unlockSlider = NSSlider(value: -65, minValue: -90, maxValue: -40, target: nil, action: nil)
+    let unlockSlider = ThresholdSlider(value: -65, minValue: -90, maxValue: -40, target: nil, action: nil)
     let unlockValueLabel = NSTextField(labelWithString: "-65 dBm")
     let delaySlider = NSSlider(value: 3, minValue: 1, maxValue: 30, target: nil, action: nil)
     let delayValueLabel = NSTextField(labelWithString: "3s")
@@ -688,6 +702,8 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     }
 
     private var isSyncingControls = false
+    /// Limits when the current slider drag began, and what they become if it is released now.
+    private var thresholdDrag: (start: ProxLockConfig, preview: ProxLockConfig)?
     private(set) var isDeviceMenuOpen = false
     private var needsDeferredDeviceRender = false
     private var lastDeviceMenuSignature: [DeviceMenuSignatureItem] = []
@@ -774,6 +790,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             }
             settingsCard.isHidden = true
         }
+        onSettingsExpandedChanged?(expanded)
 
         if animatedResize && isViewLoaded {
             updatePreferredContentSize()
@@ -1134,9 +1151,11 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
 
         lockSlider.target = self
         lockSlider.action = #selector(handleLockSliderChanged)
+        lockSlider.onDragEnded = { [weak self] in self?.applyThresholdDrag() }
 
         unlockSlider.target = self
         unlockSlider.action = #selector(handleUnlockSliderChanged)
+        unlockSlider.onDragEnded = { [weak self] in self?.applyThresholdDrag() }
 
         delaySlider.target = self
         delaySlider.action = #selector(handleDelaySliderChanged)
@@ -1182,8 +1201,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             deviceTitleLabel.stringValue = "No iPhone"
         }
 
-        rssiMeter.lockThreshold = snapshot.config.lockThreshold
-        rssiMeter.unlockThreshold = snapshot.config.unlockThreshold
+        renderThresholds(thresholdDrag?.preview ?? snapshot.config)
         rssiMeter.smoothedRssi = snapshot.smoothedRssi
 
         if let raw = snapshot.rawRssi, let smoothed = snapshot.smoothedRssi {
@@ -1217,6 +1235,8 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             errorMessage = "Auto-unlock paused after \(snapshot.consecutiveUnconfirmedUnlockAttempts) failed attempts. Unlock manually or update password."
         } else if let warning = coordinator.lastStatusWarning, !warning.isEmpty {
             errorMessage = warning
+        } else if snapshot.typedPasswordDidNotUnlock, coordinator.hasSavedPassword {
+            errorMessage = "ProxLock typed your saved password, but the Mac stayed locked. If your password changed, click Password to update it."
         } else if case let .failed(updateError) = coordinator.updateState {
             errorMessage = updateError
         } else {
@@ -1238,12 +1258,6 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             }
         }
         unlockErrorLabel.invalidateIntrinsicContentSize()
-
-        lockSlider.integerValue = snapshot.config.lockThreshold
-        lockValueLabel.stringValue = "\(snapshot.config.lockThreshold) dBm"
-
-        unlockSlider.integerValue = snapshot.config.unlockThreshold
-        unlockValueLabel.stringValue = "\(snapshot.config.unlockThreshold) dBm"
 
         let delayInt = Int(snapshot.config.lockDelaySeconds.rounded())
         delaySlider.integerValue = delayInt
@@ -1302,6 +1316,15 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         if isViewLoaded && layoutChanged {
             updatePreferredContentSize()
         }
+    }
+
+    private func renderThresholds(_ config: ProxLockConfig) {
+        rssiMeter.lockThreshold = config.lockThreshold
+        rssiMeter.unlockThreshold = config.unlockThreshold
+        lockSlider.integerValue = config.lockThreshold
+        lockValueLabel.stringValue = "\(config.lockThreshold) dBm"
+        unlockSlider.integerValue = config.unlockThreshold
+        unlockValueLabel.stringValue = "\(config.unlockThreshold) dBm"
     }
 
     private func updatePairingRowVisibility(snapshot: ProxLockSnapshot) -> Bool {
@@ -1541,13 +1564,36 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     @objc private func handleLockSliderChanged() {
         guard !isSyncingControls else { return }
         let value = lockSlider.integerValue
-        coordinator.updateConfig { $0.setLockThreshold(value) }
+        changeThresholds(with: lockSlider) { $0.setLockThreshold(value) }
     }
 
     @objc private func handleUnlockSliderChanged() {
         guard !isSyncingControls else { return }
         let value = unlockSlider.integerValue
-        coordinator.updateConfig { $0.setUnlockThreshold(value) }
+        changeThresholds(with: unlockSlider) { $0.setUnlockThreshold(value) }
+    }
+
+    /// A drag is only previewed, always from the limits it began with, so overshooting can't push the
+    /// other limit away for good and the Mac can't lock mid-drag. Arrow keys and VoiceOver apply directly.
+    private func changeThresholds(with slider: ThresholdSlider, _ change: (inout ProxLockConfig) -> Void) {
+        guard slider.isDragging else {
+            coordinator.updateConfig(change)
+            return
+        }
+        let start = thresholdDrag?.start ?? coordinator.snapshot.config
+        var preview = start
+        change(&preview)
+        thresholdDrag = (start, preview)
+        renderThresholds(preview)
+    }
+
+    private func applyThresholdDrag() {
+        guard let preview = thresholdDrag?.preview else { return }
+        thresholdDrag = nil
+        coordinator.updateConfig {
+            $0.setLockThreshold(preview.lockThreshold)
+            $0.setUnlockThreshold(preview.unlockThreshold)
+        }
     }
 
     @objc private func handleDelaySliderChanged() {

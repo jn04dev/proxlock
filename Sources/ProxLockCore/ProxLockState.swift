@@ -49,6 +49,7 @@ public enum ProxLockEvent: Equatable, Sendable {
     case markDeviceBonded(id: UUID)
     case clearDeviceBond(id: UUID)
     case updateConfig(ProxLockConfig, at: Date)
+    case thresholdDragChanged(isActive: Bool)
     case pause(until: Date?, at: Date)
     case resume(at: Date, sessionState: ScreenSessionState)
     case rssiSample(rssi: Int, at: Date)

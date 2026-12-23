@@ -74,6 +74,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        popoverVC.finishThresholdDrag()
         coordinator.setPickerVisible(false)
         coordinator.setPopoverOpen(false)
     }

@@ -255,6 +255,10 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         dispatch(.updateConfig(updated, at: Date()))
     }
 
+    func setThresholdDragActive(_ active: Bool) {
+        dispatch(.thresholdDragChanged(isActive: active))
+    }
+
     func setPauseMode(until: Date?, active: Bool) {
         if active {
             dispatch(.resume(at: Date(), sessionState: screenInspector.currentSessionState()))

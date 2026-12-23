@@ -17,6 +17,8 @@ public protocol ProxLockPopoverCoordinating: AnyObject {
     func refreshDeviceScan()
     func selectDevice(id: UUID?, name: String?)
     func updateConfig(_ transform: (inout ProxLockConfig) -> Void)
+    /// While a lock or unlock limit is being dragged, the Mac must not lock.
+    func setThresholdDragActive(_ active: Bool)
     func setPauseMode(until: Date?, active: Bool)
     func setLaunchAtLogin(_ enabled: Bool) throws
     func setAutoUpdate(_ enabled: Bool)
@@ -609,13 +611,15 @@ final class RssiMeterView: NSView {
     }
 }
 
-/// Tells a mouse drag from other changes, and reports when the drag ends.
+/// Tells a mouse drag from other changes, and reports when the drag begins and ends.
 final class ThresholdSlider: NSSlider {
     var isDragging = false
+    var onDragBegan: (() -> Void)?
     var onDragEnded: (() -> Void)?
 
     override func mouseDown(with event: NSEvent) {
         isDragging = true
+        onDragBegan?()
         super.mouseDown(with: event) // tracks the drag and returns when the mouse is released
         isDragging = false
         onDragEnded?()
@@ -1159,11 +1163,14 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
 
         lockSlider.target = self
         lockSlider.action = #selector(handleLockSliderChanged)
-        lockSlider.onDragEnded = { [weak self] in self?.applyThresholdDrag() }
 
         unlockSlider.target = self
         unlockSlider.action = #selector(handleUnlockSliderChanged)
-        unlockSlider.onDragEnded = { [weak self] in self?.applyThresholdDrag() }
+
+        for slider in [lockSlider, unlockSlider] {
+            slider.onDragBegan = { [weak self] in self?.coordinator.setThresholdDragActive(true) }
+            slider.onDragEnded = { [weak self] in self?.finishThresholdDrag() }
+        }
 
         delaySlider.target = self
         delaySlider.action = #selector(handleDelaySliderChanged)
@@ -1599,13 +1606,17 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         renderThresholds(preview)
     }
 
-    private func applyThresholdDrag() {
-        guard let preview = thresholdDrag?.preview else { return }
-        thresholdDrag = nil
-        coordinator.updateConfig {
-            $0.setLockThreshold(preview.lockThreshold)
-            $0.setUnlockThreshold(preview.unlockThreshold)
+    /// Applies the previewed limits first, so locking resumes on the new ones. The popover can close
+    /// with the mouse still down, so closing it ends the drag too.
+    public func finishThresholdDrag() {
+        if let preview = thresholdDrag?.preview {
+            thresholdDrag = nil
+            coordinator.updateConfig {
+                $0.setLockThreshold(preview.lockThreshold)
+                $0.setUnlockThreshold(preview.unlockThreshold)
+            }
         }
+        coordinator.setThresholdDragActive(false)
     }
 
     @objc private func handleDelaySliderChanged() {

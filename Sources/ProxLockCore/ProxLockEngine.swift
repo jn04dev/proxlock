@@ -26,6 +26,8 @@ public struct ProxLockEngine: Sendable {
     public private(set) var requireDepartureBeforeNextUnlock: Bool
     public private(set) var consecutiveUnconfirmedUnlockAttempts: Int
     public private(set) var isActivitySuppressed: Bool
+    /// A lock or unlock limit is being dragged, so ProxLock must not lock on the old limits.
+    public private(set) var isThresholdDragActive = false
     /// ProxLock typed the saved password but the Mac was then unlocked by hand. Kept until the
     /// password is updated or an unlock works, because the popover can't be opened while locked.
     public private(set) var typedPasswordDidNotUnlock = false
@@ -117,6 +119,9 @@ public struct ProxLockEngine: Sendable {
 
         case let .updateConfig(newConfig, now):
             handleUpdateConfig(newConfig, at: now, effects: &effects)
+
+        case let .thresholdDragChanged(isActive):
+            isThresholdDragActive = isActive
 
         case let .pause(until, _):
             handlePause(until: until, effects: &effects)
@@ -396,6 +401,7 @@ public struct ProxLockEngine: Sendable {
             // `.screenLocked` can arrive before the next tick, so restart the window here as well.
             signalReferenceTime = now
             isActivitySuppressed = false
+            isThresholdDragActive = false
             updateScanMode(.stopped, effects: &effects)
             return
         }
@@ -484,6 +490,7 @@ public struct ProxLockEngine: Sendable {
     private mutating func handleScreenLocked(at now: Date, effects: inout [ProxLockEffect]) {
         sessionState = .locked
         isActivitySuppressed = false
+        isThresholdDragActive = false
         lockRetrySuppressedUntil = nil
         departureBelowThresholdSince = nil
         backoffResumeGraceUntil = nil
@@ -637,6 +644,7 @@ public struct ProxLockEngine: Sendable {
         departureBelowThresholdSince = nil
         backoffResumeGraceUntil = nil
         isActivitySuppressed = false
+        isThresholdDragActive = false
         if case .awayGrace = state {
             state = .scanning
         }
@@ -797,7 +805,7 @@ public struct ProxLockEngine: Sendable {
         case let .awayGrace(since):
             if !isAway {
                 state = .presentUnlocked
-            } else if now.timeIntervalSince(since) >= config.lockDelaySeconds {
+            } else if !isThresholdDragActive, now.timeIntervalSince(since) >= config.lockDelaySeconds {
                 lockedOrigin = .proxLock
                 manualLockAwaitingDeparture = false
                 requireDepartureBeforeNextUnlock = false

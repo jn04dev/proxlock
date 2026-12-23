@@ -124,6 +124,58 @@ struct ProxLockEngineTests {
         #expect(engine.state == .scanning)
     }
 
+    /// An engine whose away grace has run out while a limit is being dragged, with Activity Guard off.
+    private func makeEngineAwayDuringThresholdDrag() -> ProxLockEngine {
+        var engine = makeConfiguredEngine(lockDelay: 3.0, activityGuard: false)
+        engine.handle(.thresholdDragChanged(isActive: true))
+        engine.handle(.rssiSample(rssi: -80, at: t0.addingTimeInterval(1)))
+        for second in 1...8 {
+            let effects = engine.handle(.tick(at: t0.addingTimeInterval(TimeInterval(second)), userIdleSeconds: 0.1, sessionState: .unlocked))
+            #expect(!effects.contains(.lockScreen(.instantLockAndSleep)))
+        }
+        #expect(engine.state == .awayGrace(since: t0.addingTimeInterval(1)))
+        return engine
+    }
+
+    @Test("Never locks while a limit is being dragged, but does as soon as the drag ends with the iPhone still away")
+    func thresholdDragHoldsBackLock() {
+        var engine = makeEngineAwayDuringThresholdDrag()
+        engine.handle(.thresholdDragChanged(isActive: false))
+        let effects = engine.handle(.tick(at: t0.addingTimeInterval(9), userIdleSeconds: 0.1, sessionState: .unlocked))
+        #expect(effects.contains(.lockScreen(.instantLockAndSleep)))
+        #expect(engine.state == .lockedByProxLock)
+    }
+
+    @Test("A drag that ends on a limit the iPhone still meets cancels the lock")
+    func thresholdDragToPresentCancelsLock() {
+        var engine = makeEngineAwayDuringThresholdDrag()
+        var config = engine.config
+        config.setLockThreshold(-85)
+        engine.handle(.updateConfig(config, at: t0.addingTimeInterval(8.5)))
+        engine.handle(.thresholdDragChanged(isActive: false))
+        for second in 9...14 { // before the 15 second signal loss limit
+            let effects = engine.handle(.tick(at: t0.addingTimeInterval(TimeInterval(second)), userIdleSeconds: 0.1, sessionState: .unlocked))
+            #expect(!effects.contains(.lockScreen(.instantLockAndSleep)))
+        }
+        #expect(engine.state == .presentUnlocked)
+    }
+
+    @Test("A drag whose end is never reported can't outlast a lock, sleep or user switch")
+    func thresholdDragNeverSticks() {
+        let endings: [ProxLockEvent] = [
+            .screenLocked(at: t0.addingTimeInterval(1)),
+            .systemWillSleep(at: t0.addingTimeInterval(1)),
+            .tick(at: t0.addingTimeInterval(1), userIdleSeconds: 0.1, sessionState: .offConsole)
+        ]
+        for ending in endings {
+            var engine = makeConfiguredEngine()
+            engine.handle(.thresholdDragChanged(isActive: true))
+            #expect(engine.isThresholdDragActive)
+            engine.handle(ending)
+            #expect(!engine.isThresholdDragActive, "\(ending)")
+        }
+    }
+
     @Test("Brief RSSI dip recovers during away grace without locking")
     func briefDipRecoversDuringAwayGrace() {
         var engine = makeConfiguredEngine(lockDelay: 3.0)

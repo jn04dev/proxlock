@@ -18,6 +18,8 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     var bluetoothSettingsOpenCount: Int = 0
     var bluetoothPrivacySettingsOpenCount: Int = 0
     var savedConfigs: [ProxLockConfig] = []
+    /// What the popover asked for during a drag, in order.
+    var dragLog: [String] = []
 
     init(
         snapshot: ProxLockSnapshot,
@@ -53,7 +55,9 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
         var config = snapshot.config
         transform(&config)
         savedConfigs.append(config)
+        dragLog.append("save")
     }
+    func setThresholdDragActive(_ active: Bool) { dragLog.append(active ? "begin" : "end") }
     func setPauseMode(until: Date?, active: Bool) {}
     func setLaunchAtLogin(_ enabled: Bool) throws { isLaunchAtLoginEnabled = enabled }
     func setAutoUpdate(_ enabled: Bool) { isAutoUpdateEnabled = enabled }
@@ -493,6 +497,42 @@ struct PopoverLayoutTests {
         #expect(coordinator.savedConfigs.last?.unlockThreshold == -60)
     }
 
+    @Test("Locking is held back during a drag and resumes only once the new limits are saved")
+    func thresholdDragHoldsBackLocking() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        func drag(_ slider: ThresholdSlider, to value: Int?) {
+            slider.isDragging = true
+            slider.onDragBegan?()
+            if let value {
+                slider.integerValue = value
+                slider.sendAction(slider.action, to: slider.target)
+            }
+        }
+        for slider in [vc.lockSlider, vc.unlockSlider] {
+            coordinator.dragLog = []
+            drag(slider, to: -70)
+            #expect(coordinator.dragLog == ["begin"])
+            slider.isDragging = false
+            slider.onDragEnded?()
+            #expect(coordinator.dragLog == ["begin", "save", "end"])
+        }
+
+        // A click that moves nothing has nothing to save, but must still end.
+        coordinator.dragLog = []
+        drag(vc.lockSlider, to: nil)
+        vc.lockSlider.onDragEnded?()
+        #expect(coordinator.dragLog == ["begin", "end"])
+
+        // The popover can close with the mouse still down. Releasing it later saves nothing twice.
+        coordinator.dragLog = []
+        drag(vc.lockSlider, to: -80)
+        vc.finishThresholdDrag()
+        #expect(coordinator.dragLog == ["begin", "save", "end"])
+        #expect(coordinator.savedConfigs.last?.lockThreshold == -80)
+        vc.lockSlider.onDragEnded?()
+        #expect(coordinator.dragLog == ["begin", "save", "end", "end"])
+    }
+
     /// Stands in for AppKit's own mouse tracking, which can't run inside the test process: it stops the
     /// main run loop, and the run then ends early while still reporting success.
     private final class TrackingStubCell: NSSliderCell {
@@ -503,7 +543,7 @@ struct PopoverLayoutTests {
         }
     }
 
-    @Test("A limit slider counts as dragging until the mouse is released, then reports it once")
+    @Test("A limit slider reports a drag when the mouse goes down and once more when it is released")
     func thresholdSliderReportsDrag() throws {
         Self.ensureAppInitialized()
         let slider = ThresholdSlider(frame: NSRect(x: 0, y: 0, width: 200, height: 20))
@@ -511,13 +551,14 @@ struct PopoverLayoutTests {
         slider.cell = cell
         var log: [String] = []
         cell.onTrack = { log.append("tracking, dragging: \(slider.isDragging)") }
+        slider.onDragBegan = { log.append("began, dragging: \(slider.isDragging)") }
         slider.onDragEnded = { log.append("ended, dragging: \(slider.isDragging)") }
 
         slider.mouseDown(with: try #require(NSEvent.mouseEvent(
             with: .leftMouseDown, location: NSPoint(x: 100, y: 10), modifierFlags: [], timestamp: 0,
             windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
         )))
-        #expect(log == ["tracking, dragging: true", "ended, dragging: false"])
+        #expect(log == ["began, dragging: true", "tracking, dragging: true", "ended, dragging: false"])
     }
 
     @Test("Reports when Settings, and with it the iPhone picker, is shown or hidden")

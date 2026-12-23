@@ -122,6 +122,11 @@ struct PopoverLayoutTests {
         return (vc.view, size)
     }
 
+    /// The part of a control that is drawn; some button styles have a wider frame than that.
+    private static func drawnRect(of control: NSView, in root: NSView) -> NSRect {
+        control.superview?.convert(control.alignmentRect(forFrame: control.frame), to: root) ?? .zero
+    }
+
     private static func visibleInteractiveControls(in vc: PopoverViewController, includeClearPassword: Bool) -> [(String, NSView)] {
         var controls: [(String, NSView)] = [
             ("pauseControl", vc.pauseControl),
@@ -195,7 +200,7 @@ struct PopoverLayoutTests {
         let controls = visibleInteractiveControls(in: vc, includeClearPassword: includeClearPassword)
         var controlFrames: [(String, NSRect)] = []
         for (name, control) in controls {
-            let rect = control.convert(control.bounds, to: root)
+            let rect = drawnRect(of: control, in: root)
             #expect(rect.width >= 14, "\(name) width \(rect.width) < 14")
             #expect(rect.height >= 14, "\(name) height \(rect.height) < 14")
             #expect(rect.minX >= -0.5 && rect.maxX <= root.bounds.maxX + 0.5, "\(name) clipped X: \(rect) in \(root.bounds)")
@@ -485,36 +490,31 @@ struct PopoverLayoutTests {
         #expect(coordinator.savedConfigs.last?.unlockThreshold == -60)
     }
 
-    @Test("A real mouse drag on a limit is tracked until release and saved once")
-    func mouseDragOnThresholdSlider() throws {
-        let (vc, coordinator) = Self.makeExpandedPopover()
-        let (root, size) = Self.layoutForTesting(vc)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = root
-        window.orderFrontRegardless()
-        defer { window.orderOut(nil) }
-
-        let slider = vc.lockSlider
-        func event(_ type: NSEvent.EventType, at value: Double) throws -> NSEvent {
-            let fraction = (value - slider.minValue) / (slider.maxValue - slider.minValue)
-            let point = slider.convert(NSPoint(x: slider.bounds.width * fraction, y: slider.bounds.midY), to: nil)
-            return try #require(NSEvent.mouseEvent(
-                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-            ))
+    /// Stands in for AppKit's own mouse tracking, which can't run inside the test process: it stops the
+    /// main run loop, and the run then ends early while still reporting success.
+    private final class TrackingStubCell: NSSliderCell {
+        var onTrack: (() -> Void)?
+        override func trackMouse(with event: NSEvent, in cellFrame: NSRect, of controlView: NSView, untilMouseUp flag: Bool) -> Bool {
+            onTrack?()
+            return true
         }
+    }
 
-        // Queue the rest of the drag first: mouseDown only returns once the mouse is released.
-        NSApp.postEvent(try event(.leftMouseDragged, at: -56), atStart: false)
-        NSApp.postEvent(try event(.leftMouseDragged, at: -74), atStart: false)
-        NSApp.postEvent(try event(.leftMouseUp, at: -74), atStart: false)
-        slider.mouseDown(with: try event(.leftMouseDown, at: -75))
+    @Test("A limit slider counts as dragging until the mouse is released, then reports it once")
+    func thresholdSliderReportsDrag() throws {
+        Self.ensureAppInitialized()
+        let slider = ThresholdSlider(frame: NSRect(x: 0, y: 0, width: 200, height: 20))
+        let cell = TrackingStubCell()
+        slider.cell = cell
+        var log: [String] = []
+        cell.onTrack = { log.append("tracking, dragging: \(slider.isDragging)") }
+        slider.onDragEnded = { log.append("ended, dragging: \(slider.isDragging)") }
 
-        let saved = try #require(coordinator.savedConfigs.first)
-        #expect(coordinator.savedConfigs.count == 1)
-        #expect((-77 ... -71).contains(saved.lockThreshold), "lock limit \(saved.lockThreshold)")
-        #expect(saved.unlockThreshold == -65)
+        slider.mouseDown(with: try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: NSPoint(x: 100, y: 10), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        )))
+        #expect(log == ["tracking, dragging: true", "ended, dragging: false"])
     }
 
     @Test("Reports when Settings, and with it the iPhone picker, is shown or hidden")

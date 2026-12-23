@@ -6,8 +6,12 @@ jobs:
   test:
     runs-on: macos-15
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - run: swift --version
+      - uses: actions/checkout@v5
       - run: swift build --build-tests
-      - run: swift test --skip-build
+      - run: swift test --skip-build 2>&1 | tee test.log
+      # A test process that stops early still exits with 0, so look for its last line as well.
+      - run: grep -E "Test run with [0-9]+ tests? passed" test.log

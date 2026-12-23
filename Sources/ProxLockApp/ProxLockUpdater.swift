@@ -445,8 +445,7 @@ final class ProxLockUpdater {
                         zipURL: zipURL,
                         stagingDir: dir,
                         validated: validated,
-                        hostOSVersion: hostOS,
-                        requiredArch: requiredArch
+                        hostOSVersion: hostOS
                     )
                 }.value
                 try Task.checkCancellation()
@@ -646,8 +645,7 @@ final class ProxLockUpdater {
         zipURL: URL,
         stagingDir: URL,
         validated: ValidatedProxLockRelease,
-        hostOSVersion: String,
-        requiredArch: String
+        hostOSVersion: String
     ) throws -> URL {
         let release = validated.manifest
 
@@ -673,8 +671,7 @@ final class ProxLockUpdater {
             withIntermediateDirectories: false,
             attributes: [.posixPermissions: NSNumber(value: 0o700)]
         )
-        let dittoResult = try runTool(executable: "/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
-        guard dittoResult.exitCode == 0 else {
+        guard try runTool("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path]) == 0 else {
             throw ProxLockUpdateError.toolFailed("Archive extraction failed.")
         }
 
@@ -707,16 +704,14 @@ final class ProxLockUpdater {
             throw ProxLockUpdateError.verificationFailed("Update requires macOS \(minSys) or newer.")
         }
 
-        // 6) Verify Mach-O arm64 slice via lipo -archs
+        // 6) Verify Mach-O arm64 slice
         let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
         let execURL = macOSDir.appendingPathComponent(ProxLockReleaseManifest.expectedExecutableName, isDirectory: false)
         guard isRealDirectory(macOSDir), isRealRegularFile(execURL) else {
             throw ProxLockUpdateError.verificationFailed("Extracted app is missing executable.")
         }
-        let lipoResult = try runTool(executable: "/usr/bin/lipo", arguments: ["-archs", execURL.path])
-        let slices = Set(lipoResult.stdout.split(whereSeparator: \.isWhitespace).map(String.init))
-        guard lipoResult.exitCode == 0, slices.contains(requiredArch) else {
-            throw ProxLockUpdateError.verificationFailed("Update binary lacks required \(requiredArch) slice.")
+        guard containsARM64Code(execURL) else {
+            throw ProxLockUpdateError.verificationFailed("Update binary lacks required arm64 slice.")
         }
 
         // 7) Cryptographic Apple-anchored signature verification via Security.framework:
@@ -726,13 +721,12 @@ final class ProxLockUpdater {
         try verifyCryptographicCodeSignature(of: stagedApp)
 
         // Defense-in-depth strict deep verification via codesign CLI.
-        let verifyResult = try runTool(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
-        guard verifyResult.exitCode == 0 else {
+        guard try runTool("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path]) == 0 else {
             throw ProxLockUpdateError.verificationFailed("Code signature integrity verification failed.")
         }
 
         // 8) Strip quarantine attribute if present
-        _ = try? runTool(executable: "/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
+        _ = try? runTool("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
 
         return stagedApp
     }
@@ -877,50 +871,24 @@ final class ProxLockUpdater {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    private struct ToolOutput: Sendable {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
+    /// Reads the Mach-O header directly: `/usr/bin/lipo` only works with Apple's developer tools installed.
+    nonisolated static func containsARM64Code(_ executable: URL) -> Bool {
+        let architectures = CFBundleCopyExecutableArchitecturesForURL(executable as CFURL) as? [Int]
+        return architectures?.contains(kCFBundleExecutableArchitectureARM64) ?? false
     }
 
-    private nonisolated static func runTool(executable: String, arguments: [String]) throws -> ToolOutput {
+    /// Runs a tool that ships with macOS and returns its exit code.
+    private nonisolated static func runTool(_ executable: String, arguments: [String]) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         process.standardInput = FileHandle.nullDevice
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
-
-        let group = DispatchGroup()
-        final class DataBox: @unchecked Sendable { var data = Data() }
-        let outBox = DataBox()
-        let errBox = DataBox()
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
         process.waitUntilExit()
-        group.wait()
-
-        return ToolOutput(
-            exitCode: process.terminationStatus,
-            stdout: String(decoding: outBox.data, as: UTF8.self),
-            stderr: String(decoding: errBox.data, as: UTF8.self)
-        )
+        return process.terminationStatus
     }
 
     private static func openBoundedDiagnosticLogFD() -> Int32 {

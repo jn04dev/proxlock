@@ -26,6 +26,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popoverVC.onPreferredContentSizeChanged = { [weak self] size in
             self?.popover.contentSize = size
         }
+        popoverVC.onSettingsExpandedChanged = { [weak self] expanded in
+            guard let self, self.popover.isShown else { return }
+            self.coordinator.setPickerVisible(expanded)
+        }
 
         if let button = statusItem.button {
             button.target = self
@@ -59,8 +63,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             return
         }
         guard let button = statusItem.button else { return }
-        coordinator.setPickerOpen(true)
-        _ = popoverVC.view
+        _ = popoverVC.view // loading it decides whether Settings starts expanded
+        coordinator.setPopoverOpen(true)
+        coordinator.setPickerVisible(popoverVC.isSettingsExpanded)
         popoverVC.render(snapshot: coordinator.snapshot)
         popoverVC.renderDiscoveredDevices(coordinator.discoveredDevices, snapshot: coordinator.snapshot)
         popover.contentSize = popoverVC.updatePreferredContentSize()
@@ -69,7 +74,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        coordinator.setPickerOpen(false)
+        coordinator.setPickerVisible(false)
+        coordinator.setPopoverOpen(false)
     }
 
     private func handleSnapshotUpdate(_ snapshot: ProxLockSnapshot) {

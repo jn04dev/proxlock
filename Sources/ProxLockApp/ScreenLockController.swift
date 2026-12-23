@@ -6,7 +6,7 @@ import ProxLockCore
 
 enum ScreenLockResult: Equatable, Sendable {
     case locked
-    case screensaverStarted
+    case screensaverDismissed
     case failed(String)
 }
 
@@ -87,10 +87,26 @@ final class ScreenLockController: Sendable {
                 if let error {
                     completion(.failed("Could not start Screen Saver: \(error.localizedDescription)"))
                 } else {
-                    completion(.screensaverStarted)
+                    self.lockQueue.async {
+                        completion(self.confirmScreenSaverLocked())
+                    }
                 }
             }
         }
+    }
+
+    /// macOS decides whether the screen saver also locks the Mac, so check that it did. The default
+    /// wait covers the "require password after 5 seconds" setting.
+    func confirmScreenSaverLocked(timeoutMs: Int = 8_000) -> ScreenLockResult {
+        let startedAt = Date()
+        if waitForSecuredSession(timeoutMs: timeoutMs) {
+            return .locked
+        }
+        // Input since the screen saver started means someone is back and dismissed it.
+        if screenInspector.userIdleSeconds() < Date().timeIntervalSince(startedAt) {
+            return .screensaverDismissed
+        }
+        return .failed("The screen saver started but your Mac did not lock. In System Settings > Lock Screen, require a password immediately after the screen saver begins.")
     }
 
     private static func invokeSACLockScreenImmediate() -> Bool {

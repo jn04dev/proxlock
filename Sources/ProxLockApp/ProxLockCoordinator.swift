@@ -198,12 +198,19 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
 
     // MARK: - User Actions from Menu Bar UI
 
-    func setPickerOpen(_ open: Bool) {
-        bleMonitor.setPickerActive(open)
+    func setPopoverOpen(_ open: Bool) {
+        bleMonitor.setPopoverOpen(open)
         if open {
             refreshPasswordStatusCache()
             onSnapshotUpdated?(engine.snapshot)
+        } else {
+            lastStatusWarning = nil // it has been seen now
         }
+    }
+
+    /// Scans for nearby devices, which is only worth it while the iPhone picker is on screen.
+    func setPickerVisible(_ visible: Bool) {
+        bleMonitor.setPickerActive(visible)
     }
 
     func refreshDeviceScan() {
@@ -246,7 +253,12 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     }
 
     func saveLoginPassword(utf8Bytes: inout [UInt8]) throws {
-        try keychainStore.savePasswordBytes(&utf8Bytes)
+        do {
+            try keychainStore.savePasswordBytes(&utf8Bytes)
+        } catch {
+            refreshPasswordStatusCache() // the previous password may already be gone
+            throw error
+        }
         hasSavedPassword = true
         lastStatusWarning = nil
         dispatch(.passwordUpdated(at: Date()))
@@ -296,11 +308,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     }
 
     private func dispatch(_ event: ProxLockEvent) {
-        let effects = engine.handle(event)
-        if case .screenUnlocked = event {
-            lastStatusWarning = nil
-        }
-        for effect in effects {
+        for effect in engine.handle(event) {
             execute(effect)
         }
         onSnapshotUpdated?(engine.snapshot)
@@ -313,7 +321,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     switch result {
-                    case .locked, .screensaverStarted:
+                    case .locked, .screensaverDismissed:
                         break
                     case let .failed(reason):
                         self.lastStatusWarning = reason

@@ -25,7 +25,7 @@ enum KeychainPasswordError: Error, Equatable, Sendable {
         case .interactionNotAllowed:
             return "Login Keychain requires unlock or app authorization; unlock manually to continue."
         case .unexpectedItemOwner:
-            return "Existing Keychain item is not exclusively owned by this ProxLock build. Clear or delete it in Keychain Access first."
+            return "The saved Keychain item belongs to another app or ProxLock build. Delete it in Keychain Access first."
         case let .accessControlCreationFailed(status):
             return "Could not create exclusive Keychain ACL (OSStatus \(status))."
         case .unexpectedPayload:
@@ -45,11 +45,9 @@ enum KeychainPasswordError: Error, Equatable, Sendable {
 ///   `kSecAttrSynchronizable = false`.
 /// - New items are created with an explicit `SecAccess` ACL granting access ONLY to this running
 ///   ProxLock executable (`SecTrustedApplicationCreateFromPath(nil, ...)`).
-/// - Before updating an existing item, this store scopes the lookup to the default Login Keychain,
-///   verifies that EVERY decrypt and change-ACL entry lists ONLY ProxLock's exact trusted-app
-///   identity (`SecTrustedApplicationCopyData` byte equality), and updates ONLY that inspected item
-///   by `kSecValueRef`. If another app (or a previous differently signed build) owns the item, it
-///   rejects the update without overwriting or deleting it.
+/// - Saving always deletes the previous item and adds a new one with a fresh ACL, so a password is
+///   never written into an item whose ACL another app could have loosened. macOS refuses the delete
+///   (`errSecInvalidOwnerEdit`) when the item does not list ProxLock as a trusted app.
 /// - Background reads pass `LAContext.interactionNotAllowed = true` and `kSecUseAuthenticationUIFail`
 ///   so Keychain prompts cannot hang behind the lock screen.
 /// - Owned buffers (`utf8Bytes`, `NSMutableData`, `SecureBytes`) are zeroed via `memset_s`.
@@ -105,53 +103,16 @@ final class KeychainPasswordStore: Sendable {
             mutableSecret.length = 0
         }
 
-        let baseQuery = try loginKeychainBaseQuery()
+        // Prepare everything that can fail before removing the previous password.
+        var addQuery = try loginKeychainBaseQuery()
+        addQuery[kSecValueData as String] = mutableSecret
+        addQuery[kSecAttrAccess as String] = try Self.makeExclusiveSecAccess()
+        addQuery[kSecAttrLabel as String] = "ProxLock Login Password"
 
-        // Inspect any existing item in the default Login Keychain by reference before writing.
-        var existingRefQuery = baseQuery
-        existingRefQuery[kSecReturnRef as String] = true
-        existingRefQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-
-        var existingItemRef: CFTypeRef?
-        let lookupStatus = SecItemCopyMatching(existingRefQuery as CFDictionary, &existingItemRef)
-
-        switch lookupStatus {
-        case errSecSuccess:
-            guard let itemRef = existingItemRef,
-                  CFGetTypeID(itemRef) == SecKeychainItemGetTypeID() else {
-                throw KeychainPasswordError.unexpectedItemOwner
-            }
-            let keychainItem = itemRef as! SecKeychainItem
-            guard Self.isItemExclusiveToCurrentProxLock(keychainItem) else {
-                throw KeychainPasswordError.unexpectedItemOwner
-            }
-
-            // Target the exact inspected SecKeychainItem reference (never re-query by attributes).
-            let updateTarget: [String: Any] = [
-                kSecValueRef as String: keychainItem
-            ]
-            let attributesToUpdate: [String: Any] = [
-                kSecValueData as String: mutableSecret
-            ]
-            let updateStatus = SecItemUpdate(updateTarget as CFDictionary, attributesToUpdate as CFDictionary)
-            guard updateStatus == errSecSuccess else {
-                throw KeychainPasswordError.osStatus(updateStatus)
-            }
-
-        case errSecItemNotFound:
-            let exclusiveAccess = try Self.makeExclusiveSecAccess()
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = mutableSecret
-            addQuery[kSecAttrAccess as String] = exclusiveAccess
-            addQuery[kSecAttrLabel as String] = "ProxLock Login Password"
-
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw KeychainPasswordError.osStatus(addStatus)
-            }
-
-        default:
-            throw KeychainPasswordError.osStatus(lookupStatus)
+        try deletePassword()
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainPasswordError.osStatus(addStatus)
         }
     }
 
@@ -201,12 +162,15 @@ final class KeychainPasswordStore: Sendable {
     func deletePassword() throws {
         let query = try loginKeychainBaseQuery()
         let status = SecItemDelete(query as CFDictionary)
+        guard status != errSecInvalidOwnerEdit else {
+            throw KeychainPasswordError.unexpectedItemOwner
+        }
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainPasswordError.osStatus(status)
         }
     }
 
-    // MARK: - Login Keychain & ACL Ownership Helpers
+    // MARK: - Login Keychain & ACL Helpers
 
     private func loginKeychainBaseQuery() throws -> [String: Any] {
         var defaultKeychain: SecKeychain?
@@ -241,74 +205,5 @@ final class KeychainPasswordStore: Sendable {
             throw KeychainPasswordError.accessControlCreationFailed(accessStatus)
         }
         return createdAccess
-    }
-
-    /// Verifies that every decrypt AND change-ACL entry on an existing Login Keychain item lists
-    /// ONLY one trusted application whose data matches this binary AND cryptographically proves
-    /// (via a non-interactive decrypt probe on the exact `SecKeychainItem` ref) that this running
-    /// ProxLock executable's code signature satisfies that single-app ACL without user interaction.
-    private static func isItemExclusiveToCurrentProxLock(_ item: SecKeychainItem) -> Bool {
-        var selfAppRef: SecTrustedApplication?
-        guard SecTrustedApplicationCreateFromPath(nil, &selfAppRef) == errSecSuccess,
-              let selfApp = selfAppRef else {
-            return false
-        }
-        var selfDataRef: CFData?
-        guard SecTrustedApplicationCopyData(selfApp, &selfDataRef) == errSecSuccess,
-              let selfData = selfDataRef as Data?, !selfData.isEmpty else {
-            return false
-        }
-
-        var accessRef: SecAccess?
-        guard SecKeychainItemCopyAccess(item, &accessRef) == errSecSuccess,
-              let access = accessRef else {
-            return false
-        }
-
-        let authorizationsToCheck: [CFString] = [
-            kSecACLAuthorizationDecrypt,
-            kSecACLAuthorizationChangeACL
-        ]
-
-        for authorization in authorizationsToCheck {
-            guard let acls = SecAccessCopyMatchingACLList(access, authorization) as? [SecACL],
-                  !acls.isEmpty else {
-                return false
-            }
-            for acl in acls {
-                var appListRef: CFArray?
-                var descriptionRef: CFString?
-                var promptSelector = SecKeychainPromptSelector()
-                guard SecACLCopyContents(acl, &appListRef, &descriptionRef, &promptSelector) == errSecSuccess else {
-                    return false
-                }
-                // Nil list = "allow all applications"; empty or >1 app = unexpected ACL.
-                guard let appList = appListRef as? [SecTrustedApplication], appList.count == 1 else {
-                    return false
-                }
-                var listedDataRef: CFData?
-                guard SecTrustedApplicationCopyData(appList[0], &listedDataRef) == errSecSuccess,
-                      let listedData = listedDataRef as Data?,
-                      listedData == selfData else {
-                    return false
-                }
-            }
-        }
-
-        // Non-interactive decrypt probe against the exact inspected item reference proves macOS
-        // validates THIS process's code signature against that single trusted-application ACL.
-        return autoreleasepool {
-            let context = LAContext()
-            context.interactionNotAllowed = true
-            let probeQuery: [String: Any] = [
-                kSecValueRef as String: item,
-                kSecReturnData as String: true,
-                kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
-                kSecUseAuthenticationContext as String: context
-            ]
-            var probeResult: CFTypeRef?
-            let status = SecItemCopyMatching(probeQuery as CFDictionary, &probeResult)
-            return status == errSecSuccess
-        }
     }
 }

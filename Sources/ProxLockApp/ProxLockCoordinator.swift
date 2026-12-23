@@ -24,6 +24,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     private(set) var hasSavedPassword: Bool = false
     private(set) var pairingState: TargetPairingState = .unconfigured
     private var targetSelectionGeneration: UInt64 = 0
+    private var isPopoverOpen = false
 
     var onSnapshotUpdated: ((ProxLockSnapshot) -> Void)?
     var onDiscoveredDevicesUpdated: (([DiscoveredBleDevice]) -> Void)?
@@ -133,9 +134,11 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
             }
         )
 
-        self.updater = ProxLockUpdater { [weak self] in
-            self?.prepareForUpdateTermination()
-        }
+        self.updater = ProxLockUpdater(
+            canRestart: { [weak self] in self?.canRestartForUpdate ?? false },
+            onPrepareTerminate: { [weak self] in self?.prepareForUpdateTermination() }
+        )
+        self.updater.installsAutomatically = settingsStore.isAutoUpdateEnabled
         self.updater.onStateChanged = { [weak self] state in
             self?.onUpdateStateChanged?(state)
         }
@@ -157,6 +160,19 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         settingsStore.isLaunchAtLoginEnabled
     }
 
+    var isAutoUpdateEnabled: Bool {
+        settingsStore.isAutoUpdateEnabled
+    }
+
+    /// Never restart under an open popover or dialog, where someone may be typing a password.
+    private var canRestartForUpdate: Bool {
+        !isPopoverOpen && NSApp.modalWindow == nil && ProxLockUpdateSchedule.canRestart(
+            engineState: engine.state,
+            sessionState: screenInspector.currentSessionState(),
+            userIdleSeconds: screenInspector.userIdleSeconds()
+        )
+    }
+
     func start() {
         refreshPasswordStatusCache()
         registerSystemObservers()
@@ -168,7 +184,6 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         )
         bleMonitor.start()
         startTickTimer()
-        updater.scheduleSilentStartupCheck()
         onSnapshotUpdated?(engine.snapshot)
     }
 
@@ -199,6 +214,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     // MARK: - User Actions from Menu Bar UI
 
     func setPopoverOpen(_ open: Bool) {
+        isPopoverOpen = open
         bleMonitor.setPopoverOpen(open)
         if open {
             refreshPasswordStatusCache()
@@ -250,6 +266,11 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     func setLaunchAtLogin(_ enabled: Bool) throws {
         try settingsStore.setLaunchAtLogin(enabled)
         onSnapshotUpdated?(engine.snapshot)
+    }
+
+    func setAutoUpdate(_ enabled: Bool) {
+        settingsStore.setAutoUpdate(enabled)
+        updater.installsAutomatically = enabled
     }
 
     func saveLoginPassword(utf8Bytes: inout [UInt8]) throws {
@@ -367,6 +388,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
                 let idle = self.screenInspector.userIdleSeconds()
                 let sessionState = self.screenInspector.currentSessionState()
                 self.dispatch(.tick(at: now, userIdleSeconds: idle, sessionState: sessionState))
+                self.updater.tick(at: now)
             }
         }
         timer.tolerance = 0.2

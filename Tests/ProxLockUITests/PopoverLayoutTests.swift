@@ -12,6 +12,7 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     var hasSavedPassword: Bool
     var isAccessibilityTrusted: Bool
     var isLaunchAtLoginEnabled: Bool
+    var isAutoUpdateEnabled = false
     var updateState: ProxLockUpdateState
     var pairingState: TargetPairingState
     var bluetoothSettingsOpenCount: Int = 0
@@ -55,6 +56,7 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     }
     func setPauseMode(until: Date?, active: Bool) {}
     func setLaunchAtLogin(_ enabled: Bool) throws { isLaunchAtLoginEnabled = enabled }
+    func setAutoUpdate(_ enabled: Bool) { isAutoUpdateEnabled = enabled }
     func saveLoginPassword(utf8Bytes: inout [UInt8]) throws { hasSavedPassword = true }
     func clearLoginPassword() throws { hasSavedPassword = false }
     func openBluetoothSettings() { bluetoothSettingsOpenCount += 1 }
@@ -151,7 +153,8 @@ struct PopoverLayoutTests {
                 ("walkAwayControl", vc.walkAwayControl),
                 ("manualGuardSwitch", vc.manualGuardSwitch),
                 ("activityGuardSwitch", vc.activityGuardSwitch),
-                ("launchAtLoginSwitch", vc.launchAtLoginSwitch)
+                ("launchAtLoginSwitch", vc.launchAtLoginSwitch),
+                ("autoUpdateSwitch", vc.autoUpdateSwitch)
             ]
             controls.append(contentsOf: expandedControls)
             if includeClearPassword {
@@ -525,6 +528,23 @@ struct PopoverLayoutTests {
         vc.setSettingsExpanded(false)
         vc.setSettingsExpanded(true)
         #expect(reported == [false, true])
+    }
+
+    @Test("The automatic update switch shows and changes the setting, and a check without news says so")
+    func autoUpdateSwitch() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        #expect(vc.autoUpdateSwitch.state == .off)
+        vc.autoUpdateSwitch.performClick(nil)
+        #expect(coordinator.isAutoUpdateEnabled)
+        vc.autoUpdateSwitch.performClick(nil)
+        #expect(!coordinator.isAutoUpdateEnabled)
+
+        coordinator.isAutoUpdateEnabled = true
+        coordinator.updateState = .upToDate
+        vc.render(snapshot: coordinator.snapshot)
+        #expect(vc.autoUpdateSwitch.state == .on)
+        #expect(vc.updateButton.title == "Up to Date")
+        #expect(vc.unlockErrorLabel.isHidden)
     }
 
     @Test("Explains a saved password that did not unlock the Mac, but only while one is saved")

@@ -144,7 +144,7 @@ final class ProxLockUpdater {
 
     /// Literal detached swap + relaunch script accepting strictly positional parameters (`$1..$4`)
     /// with zero Swift string interpolation.
-    private static let swapScript = """
+    nonisolated static let swapScript = """
     trap '' HUP
     set -eu
     cd /
@@ -195,7 +195,7 @@ final class ProxLockUpdater {
     if [ -L "$BACKUP" ]; then
       log "error: refusing symlink backup path"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -203,7 +203,7 @@ final class ProxLockUpdater {
     if ! /bin/mv "$TARGET" "$BACKUP"; then
       log "error: backup mv failed; relaunching existing target"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -212,7 +212,7 @@ final class ProxLockUpdater {
       /bin/mv "$BACKUP" "$TARGET" || true
       log "error: swap mv failed; restored backup"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -220,14 +220,16 @@ final class ProxLockUpdater {
 
     /bin/rm -rf "$BACKUP" "$STAGING_DIR" || true
     log "relaunching $TARGET"
-    /usr/bin/open -n "$TARGET"
+    /usr/bin/open -g -n "$TARGET"
     log "done"
     """
 
     private let logger = Logger(subsystem: "com.jn04dev.proxlock", category: "Updater")
+    private let fetchManifest: @Sendable () async throws -> ProxLockReleaseManifest?
+    private let canRestart: () -> Bool
     private let onPrepareTerminate: () -> Void
+    private var schedule = ProxLockUpdateSchedule(startingAt: Date())
     private var activeTask: Task<Void, Never>?
-    private var startupTask: Task<Void, Never>?
     private var taskGeneration: UInt64 = 0
     private var isLaunchingSwapper = false
 
@@ -240,8 +242,16 @@ final class ProxLockUpdater {
     }
 
     var onStateChanged: ((ProxLockUpdateState) -> Void)?
+    var installsAutomatically = false
 
-    init(onPrepareTerminate: @escaping () -> Void) {
+    /// - Parameter canRestart: Whether ProxLock can restart right now without being asked.
+    init(
+        fetchManifest: @escaping @Sendable () async throws -> ProxLockReleaseManifest? = { try await ProxLockUpdater.fetchManifest() },
+        canRestart: @escaping () -> Bool,
+        onPrepareTerminate: @escaping () -> Void
+    ) {
+        self.fetchManifest = fetchManifest
+        self.canRestart = canRestart
         self.onPrepareTerminate = onPrepareTerminate
         Task.detached(priority: .utility) {
             Self.cleanupStaleStagingDirectories()
@@ -271,20 +281,26 @@ final class ProxLockUpdater {
         #endif
     }
 
-    func scheduleSilentStartupCheck() {
-        guard startupTask == nil else { return }
-        startupTask = Task { [weak self] in
-            defer { self?.startupTask = nil }
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self else { return }
-            self.checkForUpdates(userInitiated: false)
+    /// Called every second while ProxLock runs.
+    func tick(at now: Date) {
+        guard activeTask == nil, !isLaunchingSwapper else { return }
+        switch schedule.nextAction(
+            at: now,
+            state: state,
+            installsAutomatically: installsAutomatically,
+            canRestart: canRestart()
+        ) {
+        case .check:
+            checkForUpdates(userInitiated: false)
+        case .install(let release):
+            installUpdate(release, automatically: true)
+        case nil:
+            break
         }
     }
 
     func stop() {
         taskGeneration &+= 1
-        startupTask?.cancel()
-        startupTask = nil
         activeTask?.cancel()
         activeTask = nil
     }
@@ -292,7 +308,7 @@ final class ProxLockUpdater {
     func handleUserAction() {
         switch state {
         case .available(let release):
-            installUpdate(release)
+            installUpdate(release, automatically: false)
         case .idle, .upToDate, .failed:
             checkForUpdates(userInitiated: true)
         case .checking, .downloading, .verifying, .installing:
@@ -304,8 +320,6 @@ final class ProxLockUpdater {
         guard !isLaunchingSwapper else { return }
         switch state {
         case .checking, .downloading, .verifying, .installing:
-            return
-        case .available where !userInitiated:
             return
         case .idle, .upToDate, .available, .failed:
             break
@@ -332,11 +346,11 @@ final class ProxLockUpdater {
             }
 
             do {
-                let manifest = try await Self.fetchManifest()
+                let manifest = try await self.fetchManifest()
                 try Task.checkCancellation()
                 guard self.taskGeneration == gen else { return }
 
-                switch manifest.validateForInstall(
+                switch manifest?.validateForInstall(
                     currentVersion: installedVersion,
                     currentBuild: installedBuild,
                     hostOSVersion: hostOS,
@@ -344,8 +358,8 @@ final class ProxLockUpdater {
                 ) {
                 case .success(let validated):
                     self.state = .available(validated.manifest)
-                case .failure(.notNewer):
-                    self.state = userInitiated ? .upToDate : .idle
+                case nil, .failure(.notNewer):
+                    self.state = .upToDate
                 case .failure(let error):
                     if userInitiated {
                         self.state = .failed(error.localizedDescription)
@@ -369,7 +383,7 @@ final class ProxLockUpdater {
         }
     }
 
-    private func installUpdate(_ release: ProxLockReleaseManifest) {
+    private func installUpdate(_ release: ProxLockReleaseManifest, automatically: Bool) {
         guard !isLaunchingSwapper else { return }
 
         let targetAppURL: URL
@@ -450,6 +464,10 @@ final class ProxLockUpdater {
                 }.value
                 try Task.checkCancellation()
                 guard self.taskGeneration == gen, !self.isLaunchingSwapper else { return }
+                if automatically, !self.canRestart() {
+                    self.state = .available(release) // the moment has passed, so try again later
+                    return
+                }
 
                 self.isLaunchingSwapper = true
                 self.state = .installing(release)
@@ -477,14 +495,15 @@ final class ProxLockUpdater {
             } catch {
                 guard self.taskGeneration == gen else { return }
                 self.isLaunchingSwapper = false
-                self.state = .failed(error.localizedDescription)
+                // Losing the connection is no news during an automatic update: it is tried again later.
+                self.state = automatically && error is URLError ? .available(release) : .failed(error.localizedDescription)
             }
         }
     }
 
     // MARK: - Network Helpers (Strict HTTPS Pinning)
 
-    private nonisolated static func makePinnedConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+    nonisolated static func makePinnedConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
@@ -495,9 +514,12 @@ final class ProxLockUpdater {
         return config
     }
 
-    private nonisolated static func fetchManifest() async throws -> ProxLockReleaseManifest {
+    /// Returns `nil` when no release is published: GitHub then answers 404 for the manifest.
+    nonisolated static func fetchManifest(
+        configuration: URLSessionConfiguration = ProxLockUpdater.makePinnedConfiguration(timeout: 15)
+    ) async throws -> ProxLockReleaseManifest? {
         let delegate = PinnedGitHubSessionDelegate(maxBytes: Int64(Self.maxManifestBytes))
-        let session = URLSession(configuration: makePinnedConfiguration(timeout: 15), delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: ProxLockReleaseManifest.manifestURL)
@@ -509,6 +531,7 @@ final class ProxLockUpdater {
         guard let http = response as? HTTPURLResponse else {
             throw ProxLockUpdateError.networkFailure("Invalid update server response.")
         }
+        guard http.statusCode != 404 else { return nil }
         guard (200...299).contains(http.statusCode) else {
             throw ProxLockUpdateError.networkFailure("Update check failed (HTTP \(http.statusCode)).")
         }

@@ -10,6 +10,7 @@ public protocol ProxLockPopoverCoordinating: AnyObject {
     var hasSavedPassword: Bool { get }
     var isAccessibilityTrusted: Bool { get }
     var isLaunchAtLoginEnabled: Bool { get }
+    var isAutoUpdateEnabled: Bool { get }
     var updateState: ProxLockUpdateState { get }
     var pairingState: TargetPairingState { get }
 
@@ -18,6 +19,7 @@ public protocol ProxLockPopoverCoordinating: AnyObject {
     func updateConfig(_ transform: (inout ProxLockConfig) -> Void)
     func setPauseMode(until: Date?, active: Bool)
     func setLaunchAtLogin(_ enabled: Bool) throws
+    func setAutoUpdate(_ enabled: Bool)
     func saveLoginPassword(utf8Bytes: inout [UInt8]) throws
     func clearLoginPassword() throws
     func openBluetoothSettings()
@@ -675,6 +677,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     let manualGuardSwitch = NSSwitch()
     let activityGuardSwitch = NSSwitch()
     let launchAtLoginSwitch = NSSwitch()
+    let autoUpdateSwitch = NSSwitch()
     let clearPasswordButton = NSButton(title: "Clear", target: nil, action: nil)
     private var clearPasswordRow: NSStackView?
     private var clearPasswordDivider: HairlineDivider?
@@ -1001,6 +1004,11 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             tooltip: "Start ProxLock automatically when you sign in",
             toggle: launchAtLoginSwitch
         )
+        let updateRow = makeSwitchRow(
+            title: "Update Automatically",
+            tooltip: "Install new versions while you use your Mac. ProxLock restarts for a moment.",
+            toggle: autoUpdateSwitch
+        )
 
         // 5. Keychain Clear action (shown cleanly when password is saved)
         let pwClearLabel = NSTextField(labelWithString: "Keychain Password")
@@ -1028,7 +1036,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
                 lockRow, unlockRow, delayRow,
                 walkAwayControl,
                 divider2,
-                manualRow, activityRow, loginRow
+                manualRow, activityRow, loginRow, updateRow
             ],
             spacing: 8
         )
@@ -1036,7 +1044,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
 
         let fullWidthViews: [NSView] = [
             pickerRow, divider1, lockRow, unlockRow, delayRow,
-            walkAwayControl, divider2, manualRow, activityRow, loginRow
+            walkAwayControl, divider2, manualRow, activityRow, loginRow, updateRow
         ]
         for subview in fullWidthViews {
             subview.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -1175,6 +1183,9 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         launchAtLoginSwitch.target = self
         launchAtLoginSwitch.action = #selector(handleLaunchAtLoginToggled)
 
+        autoUpdateSwitch.target = self
+        autoUpdateSwitch.action = #selector(handleAutoUpdateToggled)
+
         clearPasswordButton.target = self
         clearPasswordButton.action = #selector(handleClearPassword)
 
@@ -1274,6 +1285,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         manualGuardSwitch.state = snapshot.config.manualLockGuardEnabled ? .on : .off
         activityGuardSwitch.state = snapshot.config.activityGuardEnabled ? .on : .off
         launchAtLoginSwitch.state = coordinator.isLaunchAtLoginEnabled ? .on : .off
+        autoUpdateSwitch.state = coordinator.isAutoUpdateEnabled ? .on : .off
         forgetButton.isEnabled = (snapshot.config.selectedDeviceID != nil)
 
         // 3-chip health strip
@@ -1641,6 +1653,11 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
             launchAtLoginSwitch.state = coordinator.isLaunchAtLoginEnabled ? .on : .off
             presentErrorAlert(title: "Launch at Login Failed", message: coordinator.describeError(error))
         }
+    }
+
+    @objc private func handleAutoUpdateToggled() {
+        guard !isSyncingControls else { return }
+        coordinator.setAutoUpdate(autoUpdateSwitch.state == .on)
     }
 
     @objc private func handleOpenBluetoothSettings() {

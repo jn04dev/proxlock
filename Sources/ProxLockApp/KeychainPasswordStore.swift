@@ -215,17 +215,21 @@ final class KeychainPasswordStore: Sendable {
             throw KeychainPasswordError.osStatus(status)
         }
         let readACLs = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt) as? [SecACL] ?? []
-        guard !readACLs.isEmpty, readACLs.allSatisfy(namesTrustedApps) else {
+        guard readACLs.count == 1, hasSingleTrustedApp(readACLs[0]) else {
             throw KeychainPasswordError.unexpectedItemOwner
         }
         return item
     }
 
-    private static func namesTrustedApps(_ acl: SecACL) -> Bool {
+    private static func hasSingleTrustedApp(_ acl: SecACL) -> Bool {
         var apps: CFArray? // stays nil when every app is allowed
         var description: CFString?
         var prompt = SecKeychainPromptSelector()
-        return SecACLCopyContents(acl, &apps, &description, &prompt) == errSecSuccess && apps != nil
+        guard SecACLCopyContents(acl, &apps, &description, &prompt) == errSecSuccess,
+              let apps else {
+            return false
+        }
+        return CFArrayGetCount(apps) == 1
     }
 
     static func defaultKeychain() throws -> SecKeychain {

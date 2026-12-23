@@ -51,14 +51,18 @@ private final class TemporaryKeychain {
         }
     }
 
-    /// Adds an item that only the app at `trustedPath` may read, or every app when it is `nil`.
-    func addItem(account: String = "me", trustedPath: String?) throws {
-        var app: SecTrustedApplication?
-        #expect(SecTrustedApplicationCreateFromPath(trustedPath, &app) == errSecSuccess)
+    /// Adds an item trusted by the listed apps (nil path means current process), or every app when `trustedPaths` is nil.
+    func addItem(account: String = "me", trustedPaths: [String?]?) throws {
+        var trustedApps: [SecTrustedApplication] = []
+        for path in trustedPaths ?? [nil] {
+            var app: SecTrustedApplication?
+            #expect(SecTrustedApplicationCreateFromPath(path, &app) == errSecSuccess)
+            trustedApps.append(try #require(app))
+        }
         var created: SecAccess?
-        #expect(SecAccessCreate("test" as CFString, [try #require(app)] as CFArray, &created) == errSecSuccess)
+        #expect(SecAccessCreate("test" as CFString, trustedApps as CFArray, &created) == errSecSuccess)
         let access = try #require(created)
-        if trustedPath == nil {
+        if trustedPaths == nil {
             for acl in try #require(SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt) as? [SecACL]) {
                 #expect(SecACLSetContents(acl, nil, "test" as CFString, []) == errSecSuccess)
             }
@@ -110,15 +114,21 @@ struct KeychainItemOwnershipTests {
         try store.deletePassword() // nothing left to delete is not an error
     }
 
-    @Test("An item that belongs to another app, or that every app may read, is refused and kept",
-          arguments: ["/bin/ls", nil])
-    func foreignItemIsKept(trustedPath: String?) throws {
-        let keychain = try TemporaryKeychain()
-        try keychain.addItem(trustedPath: trustedPath)
-        let store = keychain.makeStore()
-        #expect(throws: KeychainPasswordError.unexpectedItemOwner) { try save("mine", in: store) }
-        #expect(throws: KeychainPasswordError.unexpectedItemOwner) { try store.deletePassword() }
-        #expect(try keychain.items().count == 1)
+    @Test("An item that belongs to another app, is shared with another app, or every app may read, is refused and kept")
+    func foreignOrSharedItemIsKept() throws {
+        let cases: [[String?]?] = [
+            ["/bin/ls"],          // another app only
+            [nil, "/bin/ls"],     // current app + another app (shared ACL)
+            nil                   // every app allowed
+        ]
+        for trustedPaths in cases {
+            let keychain = try TemporaryKeychain()
+            try keychain.addItem(trustedPaths: trustedPaths)
+            let store = keychain.makeStore()
+            #expect(throws: KeychainPasswordError.unexpectedItemOwner) { try save("mine", in: store) }
+            #expect(throws: KeychainPasswordError.unexpectedItemOwner) { try store.deletePassword() }
+            #expect(try keychain.items().count == 1)
+        }
     }
 
     @Test("Several matching items are refused, even when ProxLock owns them")

@@ -55,24 +55,74 @@ struct ProxLockUpdateScheduleTests {
         #expect(installs == [100, 100 + 3600, 100 + 7200])
     }
 
+    private func canRestart(
+        _ state: ProxLockState = .presentUnlocked,
+        session: ScreenSessionState = .unlocked,
+        idle: TimeInterval = 2,
+        bluetooth: BluetoothPowerState = .poweredOn,
+        deviceID: UUID? = UUID(),
+        raw: Int? = -60,
+        smoothed: Double? = -60,
+        sampleAge: TimeInterval? = 1
+    ) -> Bool {
+        let snapshot = ProxLockSnapshot(
+            state: state, rawRssi: raw, smoothedRssi: smoothed,
+            lastValidSampleAt: sampleAge.map { start.addingTimeInterval(-$0) },
+            bluetoothState: bluetooth, scanMode: .active, manualLockAwaitingDeparture: false,
+            requireDepartureBeforeNextUnlock: false, consecutiveUnconfirmedUnlockAttempts: 0,
+            isAutoUnlockLockedOut: false, isActivitySuppressed: false,
+            config: ProxLockConfig(lockThreshold: -75, unlockThreshold: -65, selectedDeviceID: deviceID)
+        )
+        return ProxLockUpdateSchedule.canRestart(snapshot: snapshot, sessionState: session, userIdleSeconds: idle, at: start)
+    }
+
     @Test("Restarts only while the Mac is unlocked and in use, and nothing would be lost")
     func restartMoments() {
-        func canRestart(_ state: ProxLockState, _ session: ScreenSessionState = .unlocked, idle: TimeInterval = 2) -> Bool {
-            ProxLockUpdateSchedule.canRestart(engineState: state, sessionState: session, userIdleSeconds: idle)
-        }
-        #expect(canRestart(.presentUnlocked))
-        #expect(canRestart(.unconfigured))
+        #expect(canRestart())
 
-        #expect(!canRestart(.presentUnlocked, idle: 30))
+        #expect(!canRestart(idle: 30))
         for session in [ScreenSessionState.locked, .offConsole, .unknown] {
-            #expect(!canRestart(.presentUnlocked, session))
+            #expect(!canRestart(session: session))
         }
         let unsafe: [ProxLockState] = [
-            .paused(until: nil), .paused(until: start), .scanning, .awayGrace(since: start), .lockedByProxLock,
-            .lockedManually, .unlocking(attemptAt: start), .unlockCooldown(until: start)
+            .unconfigured, .paused(until: nil), .paused(until: start), .scanning, .awayGrace(since: start),
+            .lockedByProxLock, .lockedManually, .unlocking(attemptAt: start), .unlockCooldown(until: start)
         ]
         for state in unsafe {
             #expect(!canRestart(state), "\(state)")
         }
+    }
+
+    @Test("Restarts only while Bluetooth shows the iPhone nearby right now")
+    func restartNeedsLivePresence() {
+        for bluetooth in [BluetoothPowerState.unknown, .resetting, .unsupported, .unauthorized, .poweredOff] {
+            #expect(!canRestart(bluetooth: bluetooth), "\(bluetooth)")
+        }
+        #expect(!canRestart(deviceID: nil))
+
+        #expect(!canRestart(raw: nil, smoothed: nil, sampleAge: nil))
+        #expect(canRestart(sampleAge: 4.9))
+        #expect(!canRestart(sampleAge: 5))
+        #expect(!canRestart(sampleAge: -1)) // the clock was set back
+
+        #expect(canRestart(raw: -75, smoothed: -75))
+        #expect(!canRestart(raw: -76, smoothed: -60))
+        #expect(!canRestart(raw: -60, smoothed: -75.5))
+    }
+
+    @Test("The engine still says present after Bluetooth goes off, but no restart follows")
+    func bluetoothOffBlocksRestart() {
+        var engine = ProxLockEngine(
+            config: ProxLockConfig(selectedDeviceID: UUID()), initialSessionState: .unlocked,
+            initialBluetoothState: .poweredOn, now: start
+        )
+        func canRestart() -> Bool {
+            ProxLockUpdateSchedule.canRestart(snapshot: engine.snapshot, sessionState: .unlocked, userIdleSeconds: 2, at: start)
+        }
+        engine.handle(.rssiSample(rssi: -58, at: start))
+        #expect(canRestart())
+        engine.handle(.bluetoothStateChanged(.poweredOff, at: start))
+        #expect(engine.state == .presentUnlocked)
+        #expect(!canRestart())
     }
 }

@@ -1013,7 +1013,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         )
         let updateRow = makeSwitchRow(
             title: "Update Automatically",
-            tooltip: "Install new versions while you use your Mac. ProxLock restarts for a moment.",
+            tooltip: "Install new versions while you use your Mac with your iPhone nearby. ProxLock restarts for a moment.",
             toggle: autoUpdateSwitch
         )
 

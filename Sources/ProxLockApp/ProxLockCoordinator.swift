@@ -167,9 +167,10 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     /// Never restart under an open popover or dialog, where someone may be typing a password.
     private var canRestartForUpdate: Bool {
         !isPopoverOpen && NSApp.modalWindow == nil && ProxLockUpdateSchedule.canRestart(
-            engineState: engine.state,
+            snapshot: engine.snapshot,
             sessionState: screenInspector.currentSessionState(),
-            userIdleSeconds: screenInspector.userIdleSeconds()
+            userIdleSeconds: screenInspector.userIdleSeconds(),
+            at: Date()
         )
     }
 

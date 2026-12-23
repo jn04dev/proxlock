@@ -49,6 +49,7 @@ public enum ProxLockEvent: Equatable, Sendable {
     case markDeviceBonded(id: UUID)
     case clearDeviceBond(id: UUID)
     case updateConfig(ProxLockConfig, at: Date)
+    case thresholdDragChanged(isActive: Bool)
     case pause(until: Date?, at: Date)
     case resume(at: Date, sessionState: ScreenSessionState)
     case rssiSample(rssi: Int, at: Date)
@@ -119,6 +120,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
     public let consecutiveUnconfirmedUnlockAttempts: Int
     public let isAutoUnlockLockedOut: Bool
     public let isActivitySuppressed: Bool
+    public let typedPasswordDidNotUnlock: Bool
     public let config: ProxLockConfig
 
     public init(
@@ -133,6 +135,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
         consecutiveUnconfirmedUnlockAttempts: Int,
         isAutoUnlockLockedOut: Bool,
         isActivitySuppressed: Bool,
+        typedPasswordDidNotUnlock: Bool = false,
         config: ProxLockConfig
     ) {
         self.state = state
@@ -146,6 +149,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
         self.consecutiveUnconfirmedUnlockAttempts = consecutiveUnconfirmedUnlockAttempts
         self.isAutoUnlockLockedOut = isAutoUnlockLockedOut
         self.isActivitySuppressed = isActivitySuppressed
+        self.typedPasswordDidNotUnlock = typedPasswordDidNotUnlock
         self.config = config
     }
 }

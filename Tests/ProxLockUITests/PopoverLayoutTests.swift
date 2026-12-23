@@ -12,10 +12,15 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     var hasSavedPassword: Bool
     var isAccessibilityTrusted: Bool
     var isLaunchAtLoginEnabled: Bool
+    var isAutoUpdateEnabled = false
     var updateState: ProxLockUpdateState
     var pairingState: TargetPairingState
     var bluetoothSettingsOpenCount: Int = 0
     var bluetoothPrivacySettingsOpenCount: Int = 0
+    var savedConfigs: [ProxLockConfig] = []
+    /// What the popover asked for during a drag, in order.
+    var dragLog: [String] = []
+    var passwordSaveError: (any Error)?
 
     init(
         snapshot: ProxLockSnapshot,
@@ -47,10 +52,23 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
 
     func refreshDeviceScan() {}
     func selectDevice(id: UUID?, name: String?) {}
-    func updateConfig(_ transform: (inout ProxLockConfig) -> Void) {}
+    func updateConfig(_ transform: (inout ProxLockConfig) -> Void) {
+        var config = snapshot.config
+        transform(&config)
+        savedConfigs.append(config)
+        dragLog.append("save")
+    }
+    func setThresholdDragActive(_ active: Bool) { dragLog.append(active ? "begin" : "end") }
     func setPauseMode(until: Date?, active: Bool) {}
     func setLaunchAtLogin(_ enabled: Bool) throws { isLaunchAtLoginEnabled = enabled }
-    func saveLoginPassword(utf8Bytes: inout [UInt8]) throws { hasSavedPassword = true }
+    func setAutoUpdate(_ enabled: Bool) { isAutoUpdateEnabled = enabled }
+    func saveLoginPassword(utf8Bytes: inout [UInt8]) throws {
+        if let passwordSaveError {
+            hasSavedPassword = false // the old password is deleted before the new one is added
+            throw passwordSaveError
+        }
+        hasSavedPassword = true
+    }
     func clearLoginPassword() throws { hasSavedPassword = false }
     func openBluetoothSettings() { bluetoothSettingsOpenCount += 1 }
     func openBluetoothPrivacySettings() { bluetoothPrivacySettingsOpenCount += 1 }
@@ -81,7 +99,8 @@ struct PopoverLayoutTests {
         smoothedRssi: Double? = nil,
         bluetoothState: BluetoothPowerState = .poweredOn,
         isAutoUnlockLockedOut: Bool = false,
-        consecutiveFailures: Int = 0
+        consecutiveFailures: Int = 0,
+        typedPasswordDidNotUnlock: Bool = false
     ) -> ProxLockSnapshot {
         let config = ProxLockConfig(
             lockThreshold: -75,
@@ -102,6 +121,7 @@ struct PopoverLayoutTests {
             consecutiveUnconfirmedUnlockAttempts: consecutiveFailures,
             isAutoUnlockLockedOut: isAutoUnlockLockedOut,
             isActivitySuppressed: false,
+            typedPasswordDidNotUnlock: typedPasswordDidNotUnlock,
             config: config
         )
     }
@@ -113,6 +133,11 @@ struct PopoverLayoutTests {
         vc.view.frame = NSRect(origin: .zero, size: size)
         vc.view.layoutSubtreeIfNeeded()
         return (vc.view, size)
+    }
+
+    /// The part of a control that is drawn; some button styles have a wider frame than that.
+    private static func drawnRect(of control: NSView, in root: NSView) -> NSRect {
+        control.superview?.convert(control.alignmentRect(forFrame: control.frame), to: root) ?? .zero
     }
 
     private static func visibleInteractiveControls(in vc: PopoverViewController, includeClearPassword: Bool) -> [(String, NSView)] {
@@ -139,7 +164,8 @@ struct PopoverLayoutTests {
                 ("walkAwayControl", vc.walkAwayControl),
                 ("manualGuardSwitch", vc.manualGuardSwitch),
                 ("activityGuardSwitch", vc.activityGuardSwitch),
-                ("launchAtLoginSwitch", vc.launchAtLoginSwitch)
+                ("launchAtLoginSwitch", vc.launchAtLoginSwitch),
+                ("autoUpdateSwitch", vc.autoUpdateSwitch)
             ]
             controls.append(contentsOf: expandedControls)
             if includeClearPassword {
@@ -188,7 +214,7 @@ struct PopoverLayoutTests {
         let controls = visibleInteractiveControls(in: vc, includeClearPassword: includeClearPassword)
         var controlFrames: [(String, NSRect)] = []
         for (name, control) in controls {
-            let rect = control.convert(control.bounds, to: root)
+            let rect = drawnRect(of: control, in: root)
             #expect(rect.width >= 14, "\(name) width \(rect.width) < 14")
             #expect(rect.height >= 14, "\(name) height \(rect.height) < 14")
             #expect(rect.minX >= -0.5 && rect.maxX <= root.bounds.maxX + 0.5, "\(name) clipped X: \(rect) in \(root.bounds)")
@@ -431,6 +457,177 @@ struct PopoverLayoutTests {
             #expect(vc.devicePopup.menu !== initialMenu)
             #expect(vc.devicePopup.itemTitle(at: 0).contains("-64 dBm"))
         }
+    }
+
+    private static func makeExpandedPopover() -> (vc: PopoverViewController, coordinator: MockPopoverCoordinator) {
+        let coordinator = MockPopoverCoordinator(
+            snapshot: makeSnapshot(state: .presentUnlocked, deviceID: UUID(), deviceName: "Test iPhone", rawRssi: -58, smoothedRssi: -58),
+            hasSavedPassword: true,
+            isAccessibilityTrusted: true
+        )
+        let vc = PopoverViewController(coordinator: coordinator)
+        _ = vc.view
+        vc.setSettingsExpanded(true)
+        return (vc, coordinator)
+    }
+
+    @Test("Dragging a limit past the other and back moves only what is released, and saves once")
+    func thresholdDragPreviewsAndSavesOnce() throws {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        func move(_ slider: ThresholdSlider, to value: Int) {
+            slider.integerValue = value
+            slider.sendAction(slider.action, to: slider.target)
+        }
+
+        vc.lockSlider.isDragging = true
+        move(vc.lockSlider, to: -58)
+        #expect(vc.unlockSlider.integerValue == -53)
+        #expect(coordinator.savedConfigs.isEmpty)
+
+        // The 1 Hz refresh must not pull the handles back while the mouse is down.
+        vc.render(snapshot: coordinator.snapshot)
+        #expect(vc.lockSlider.integerValue == -58)
+
+        move(vc.lockSlider, to: -73)
+        #expect(vc.unlockSlider.integerValue == -65)
+        vc.lockSlider.isDragging = false
+        vc.lockSlider.onDragEnded?()
+
+        let saved = try #require(coordinator.savedConfigs.first)
+        #expect(coordinator.savedConfigs.count == 1)
+        #expect(saved.lockThreshold == -73)
+        #expect(saved.unlockThreshold == -65)
+
+        // Arrow keys and VoiceOver have no drag, so they apply directly.
+        move(vc.unlockSlider, to: -60)
+        #expect(coordinator.savedConfigs.count == 2)
+        #expect(coordinator.savedConfigs.last?.unlockThreshold == -60)
+    }
+
+    @Test("Locking is held back during a drag and resumes only once the new limits are saved")
+    func thresholdDragHoldsBackLocking() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        func drag(_ slider: ThresholdSlider, to value: Int?) {
+            slider.isDragging = true
+            slider.onDragBegan?()
+            if let value {
+                slider.integerValue = value
+                slider.sendAction(slider.action, to: slider.target)
+            }
+        }
+        for slider in [vc.lockSlider, vc.unlockSlider] {
+            coordinator.dragLog = []
+            drag(slider, to: -70)
+            #expect(coordinator.dragLog == ["begin"])
+            slider.isDragging = false
+            slider.onDragEnded?()
+            #expect(coordinator.dragLog == ["begin", "save", "end"])
+        }
+
+        // A click that moves nothing has nothing to save, but must still end.
+        coordinator.dragLog = []
+        drag(vc.lockSlider, to: nil)
+        vc.lockSlider.onDragEnded?()
+        #expect(coordinator.dragLog == ["begin", "end"])
+
+        // The popover can close with the mouse still down. Releasing it later saves nothing twice.
+        coordinator.dragLog = []
+        drag(vc.lockSlider, to: -80)
+        vc.finishThresholdDrag()
+        #expect(coordinator.dragLog == ["begin", "save", "end"])
+        #expect(coordinator.savedConfigs.last?.lockThreshold == -80)
+        vc.lockSlider.onDragEnded?()
+        #expect(coordinator.dragLog == ["begin", "save", "end", "end"])
+    }
+
+    @Test("A failed password save shows that no password is left, before the alert appears")
+    func failedPasswordSaveUpdatesPopover() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        #expect(vc.pwChip.tone == .ready)
+        #expect(vc.clearPasswordButton.isDescendant(of: vc.view))
+
+        coordinator.passwordSaveError = CocoaError(.fileWriteUnknown)
+        var alerts: [(title: String, chip: StatusChipButton.HealthTone, canClear: Bool)] = []
+        vc.showErrorAlert = { title, _ in
+            alerts.append((title, vc.pwChip.tone, vc.clearPasswordButton.isDescendant(of: vc.view)))
+        }
+        var bytes = Array("new password".utf8)
+        vc.savePassword(utf8Bytes: &bytes)
+
+        #expect(alerts.count == 1)
+        #expect(alerts.first?.title == "Keychain Save Failed")
+        #expect(alerts.first?.chip == .attention)
+        #expect(alerts.first?.canClear == false)
+    }
+
+    /// Stands in for AppKit's own mouse tracking, which can't run inside the test process: it stops the
+    /// main run loop, and the run then ends early while still reporting success.
+    private final class TrackingStubCell: NSSliderCell {
+        var onTrack: (() -> Void)?
+        override func trackMouse(with event: NSEvent, in cellFrame: NSRect, of controlView: NSView, untilMouseUp flag: Bool) -> Bool {
+            onTrack?()
+            return true
+        }
+    }
+
+    @Test("A limit slider reports a drag when the mouse goes down and once more when it is released")
+    func thresholdSliderReportsDrag() throws {
+        Self.ensureAppInitialized()
+        let slider = ThresholdSlider(frame: NSRect(x: 0, y: 0, width: 200, height: 20))
+        let cell = TrackingStubCell()
+        slider.cell = cell
+        var log: [String] = []
+        cell.onTrack = { log.append("tracking, dragging: \(slider.isDragging)") }
+        slider.onDragBegan = { log.append("began, dragging: \(slider.isDragging)") }
+        slider.onDragEnded = { log.append("ended, dragging: \(slider.isDragging)") }
+
+        slider.mouseDown(with: try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: NSPoint(x: 100, y: 10), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        )))
+        #expect(log == ["began, dragging: true", "tracking, dragging: true", "ended, dragging: false"])
+    }
+
+    @Test("Reports when Settings, and with it the iPhone picker, is shown or hidden")
+    func reportsSettingsVisibility() {
+        let (vc, _) = Self.makeExpandedPopover()
+        var reported: [Bool] = []
+        vc.onSettingsExpandedChanged = { reported.append($0) }
+        vc.setSettingsExpanded(false)
+        vc.setSettingsExpanded(true)
+        #expect(reported == [false, true])
+    }
+
+    @Test("The automatic update switch shows and changes the setting, and a check without news says so")
+    func autoUpdateSwitch() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        #expect(vc.autoUpdateSwitch.state == .off)
+        vc.autoUpdateSwitch.performClick(nil)
+        #expect(coordinator.isAutoUpdateEnabled)
+        vc.autoUpdateSwitch.performClick(nil)
+        #expect(!coordinator.isAutoUpdateEnabled)
+
+        coordinator.isAutoUpdateEnabled = true
+        coordinator.updateState = .upToDate
+        vc.render(snapshot: coordinator.snapshot)
+        #expect(vc.autoUpdateSwitch.state == .on)
+        #expect(vc.updateButton.title == "Up to Date")
+        #expect(vc.unlockErrorLabel.isHidden)
+    }
+
+    @Test("Explains a saved password that did not unlock the Mac, but only while one is saved")
+    func explainsRejectedPassword() {
+        let snapshot = Self.makeSnapshot(state: .presentUnlocked, deviceID: UUID(), deviceName: "Test iPhone", rawRssi: -58, smoothedRssi: -58, typedPasswordDidNotUnlock: true)
+        let coordinator = MockPopoverCoordinator(snapshot: snapshot, hasSavedPassword: true, isAccessibilityTrusted: true)
+        let vc = PopoverViewController(coordinator: coordinator)
+        _ = Self.layoutForTesting(vc)
+        #expect(!vc.unlockErrorLabel.isHidden)
+        #expect(vc.unlockErrorLabel.stringValue.contains("saved password"))
+        Self.assertGeometryInvariants(for: vc, heightRange: 210...360, includeClearPassword: false)
+
+        coordinator.hasSavedPassword = false
+        vc.render(snapshot: snapshot)
+        #expect(vc.unlockErrorLabel.isHidden)
     }
 
     @Test("Offscreen PNG snapshots render cleanly for compact + expanded in Aqua Light and Dark Aqua")

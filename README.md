@@ -11,7 +11,7 @@ A lightweight, native Apple Silicon macOS menu-bar utility written in Swift and 
   - Owned password buffers are zeroed via `memset_s`.
   - Fail-closed screen-lock verification (`CGSSessionScreenIsLocked` and `kCGSSessionOnConsoleKey`) before Keychain read, display wake, each typed character, and Return.
   - Consecutive failed-unlock lockout and cooldown protections.
-- **Built-in release verification:** Pinned HTTPS GitHub release manifest and SHA-256 verification for app updates.
+- **Built-in release verification:** Pinned HTTPS GitHub release manifest and SHA-256 verification for app updates, checked every 6 hours. Turn on **Update Automatically** in Settings to install them without a click while your iPhone is nearby.
 
 ## Requirements
 

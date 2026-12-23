@@ -136,6 +136,7 @@ final class BleProximityMonitor: NSObject, @unchecked Sendable {
     private var targetPeripheral: CBPeripheral?
     private var scanMode: ScanMode = .stopped
     private var isPickerActive: Bool = false
+    private var isPopoverOpen: Bool = false
     private var isScanning: Bool = false
     private var isTargetActiveMode: Bool = false
     private var lastTargetRssiDeliveredAt: Date = .distantPast
@@ -356,6 +357,16 @@ final class BleProximityMonitor: NSObject, @unchecked Sendable {
             }
 
             self.applyScanningState(forceRestart: forceRestart)
+        }
+    }
+
+    /// While the popover is open, keeps the live reading moving even when Activity Guard has backed
+    /// off and the iPhone isn't connected. Unlike the picker, this never connects to other devices.
+    func setPopoverOpen(_ open: Bool) {
+        bleQueue.async { [weak self] in
+            guard let self, self.isPopoverOpen != open else { return }
+            self.isPopoverOpen = open
+            self.applyScanningState(forceRestart: false)
         }
     }
 
@@ -1152,7 +1163,8 @@ final class BleProximityMonitor: NSObject, @unchecked Sendable {
             return
         }
 
-        let needsTargetPassiveScan = (targetDeviceID != nil && scanMode == .active && !isTargetActiveMode)
+        let wantsTargetReadings = scanMode == .active || (scanMode == .lowPowerBackoff && isPopoverOpen)
+        let needsTargetPassiveScan = (targetDeviceID != nil && wantsTargetReadings && !isTargetActiveMode)
         let shouldScan = isPickerActive || needsTargetPassiveScan
 
         if shouldScan {

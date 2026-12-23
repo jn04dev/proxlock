@@ -34,6 +34,7 @@ private final class PinnedGitHubSessionDelegate: NSObject, URLSessionTaskDelegat
     private let maxBytes: Int64
     private let onProgress: (@Sendable (Double) -> Void)?
     private var downloadContinuation: CheckedContinuation<URL, Error>?
+    private var earlyResult: Result<URL, Error>?
     private let destinationURL: URL?
 
     init(
@@ -49,14 +50,24 @@ private final class PinnedGitHubSessionDelegate: NSObject, URLSessionTaskDelegat
 
     func setContinuation(_ continuation: CheckedContinuation<URL, Error>) {
         lock.lock()
-        downloadContinuation = continuation
+        let result = earlyResult
+        if result == nil {
+            downloadContinuation = continuation
+        }
         lock.unlock()
+        if let result {
+            continuation.resume(with: result)
+        }
     }
 
-    private func completeDownload(with result: Result<URL, Error>) {
+    /// A download can be cancelled before it starts, so a result without a continuation is kept.
+    func completeDownload(with result: Result<URL, Error>) {
         lock.lock()
         let cont = downloadContinuation
         downloadContinuation = nil
+        if cont == nil, earlyResult == nil {
+            earlyResult = result
+        }
         lock.unlock()
         cont?.resume(with: result)
     }
@@ -144,7 +155,7 @@ final class ProxLockUpdater {
 
     /// Literal detached swap + relaunch script accepting strictly positional parameters (`$1..$4`)
     /// with zero Swift string interpolation.
-    private static let swapScript = """
+    nonisolated static let swapScript = """
     trap '' HUP
     set -eu
     cd /
@@ -195,7 +206,7 @@ final class ProxLockUpdater {
     if [ -L "$BACKUP" ]; then
       log "error: refusing symlink backup path"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -203,7 +214,7 @@ final class ProxLockUpdater {
     if ! /bin/mv "$TARGET" "$BACKUP"; then
       log "error: backup mv failed; relaunching existing target"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -212,7 +223,7 @@ final class ProxLockUpdater {
       /bin/mv "$BACKUP" "$TARGET" || true
       log "error: swap mv failed; restored backup"
       if [ ! -L "$TARGET" ] && [ -d "$TARGET" ]; then
-        /usr/bin/open -n "$TARGET" 2>/dev/null || true
+        /usr/bin/open -g -n "$TARGET" 2>/dev/null || true
       fi
       exit 1
     fi
@@ -220,16 +231,43 @@ final class ProxLockUpdater {
 
     /bin/rm -rf "$BACKUP" "$STAGING_DIR" || true
     log "relaunching $TARGET"
-    /usr/bin/open -n "$TARGET"
+    /usr/bin/open -g -n "$TARGET"
     log "done"
     """
 
+    /// The steps of an install that reach outside this process, so tests can stand in for them.
+    struct InstallSteps {
+        var findInstalledApp: @MainActor () throws -> URL = { try ProxLockUpdater.validateInstallTargetBundle() }
+        var download: @Sendable (_ release: ValidatedProxLockRelease, _ zipURL: URL, _ onProgress: @escaping @Sendable (Double) -> Void) async throws -> Void = {
+            try await ProxLockUpdater.downloadReleaseArchive(from: $0.downloadURL, to: $1, expectedMaxBytes: $0.manifest.sizeBytes, onProgress: $2)
+        }
+        var verify: @Sendable (_ release: ValidatedProxLockRelease, _ zipURL: URL, _ stagingDir: URL) throws -> URL = {
+            try ProxLockUpdater.verifyAndExtractUpdate(zipURL: $1, stagingDir: $2, validated: $0, hostOSVersion: ProxLockUpdater.currentHostOSVersion)
+        }
+        var launchSwapper: @MainActor (_ stagedApp: URL, _ installedApp: URL, _ stagingDir: URL) throws -> Void = {
+            try ProxLockUpdater.spawnDetachedSwapHelper(
+                parentPid: ProcessInfo.processInfo.processIdentifier, stagedApp: $0, targetApp: $1, stagingDir: $2
+            )
+        }
+        var quit: @MainActor () -> Void = {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(1500)) {
+                Darwin._exit(0)
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
     private let logger = Logger(subsystem: "com.jn04dev.proxlock", category: "Updater")
+    private let fetchManifest: @Sendable () async throws -> ProxLockReleaseManifest?
+    private let installSteps: InstallSteps
+    private let canRestart: () -> Bool
     private let onPrepareTerminate: () -> Void
-    private var activeTask: Task<Void, Never>?
-    private var startupTask: Task<Void, Never>?
+    private var schedule = ProxLockUpdateSchedule(startingAt: Date())
+    private(set) var activeTask: Task<Void, Never>?
     private var taskGeneration: UInt64 = 0
     private var isLaunchingSwapper = false
+    /// The release being installed without a click, if any.
+    private var automaticInstall: ProxLockReleaseManifest?
 
     private(set) var state: ProxLockUpdateState = .idle {
         didSet {
@@ -240,8 +278,24 @@ final class ProxLockUpdater {
     }
 
     var onStateChanged: ((ProxLockUpdateState) -> Void)?
+    var installsAutomatically = false {
+        didSet {
+            if !installsAutomatically {
+                abandonAutomaticInstall()
+            }
+        }
+    }
 
-    init(onPrepareTerminate: @escaping () -> Void) {
+    /// - Parameter canRestart: Whether ProxLock can restart right now without being asked.
+    init(
+        fetchManifest: @escaping @Sendable () async throws -> ProxLockReleaseManifest? = { try await ProxLockUpdater.fetchManifest() },
+        installSteps: InstallSteps = InstallSteps(),
+        canRestart: @escaping () -> Bool,
+        onPrepareTerminate: @escaping () -> Void
+    ) {
+        self.fetchManifest = fetchManifest
+        self.installSteps = installSteps
+        self.canRestart = canRestart
         self.onPrepareTerminate = onPrepareTerminate
         Task.detached(priority: .utility) {
             Self.cleanupStaleStagingDirectories()
@@ -256,7 +310,7 @@ final class ProxLockUpdater {
         Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "") ?? 0
     }
 
-    static var currentHostOSVersion: String {
+    nonisolated static var currentHostOSVersion: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
     }
@@ -271,28 +325,42 @@ final class ProxLockUpdater {
         #endif
     }
 
-    func scheduleSilentStartupCheck() {
-        guard startupTask == nil else { return }
-        startupTask = Task { [weak self] in
-            defer { self?.startupTask = nil }
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self else { return }
-            self.checkForUpdates(userInitiated: false)
+    /// Called every second while ProxLock runs.
+    func tick(at now: Date) {
+        guard activeTask == nil, !isLaunchingSwapper else { return }
+        switch schedule.nextAction(
+            at: now,
+            state: state,
+            installsAutomatically: installsAutomatically,
+            canRestart: canRestart()
+        ) {
+        case .check:
+            checkForUpdates(userInitiated: false)
+        case .install(let release):
+            installUpdate(release, automatically: true)
+        case nil:
+            break
         }
     }
 
     func stop() {
         taskGeneration &+= 1
-        startupTask?.cancel()
-        startupTask = nil
         activeTask?.cancel()
         activeTask = nil
+        automaticInstall = nil
+    }
+
+    /// Leaves an install that was started with a click alone.
+    private func abandonAutomaticInstall() {
+        guard let release = automaticInstall, !isLaunchingSwapper else { return }
+        stop()
+        state = .available(release)
     }
 
     func handleUserAction() {
         switch state {
         case .available(let release):
-            installUpdate(release)
+            installUpdate(release, automatically: false)
         case .idle, .upToDate, .failed:
             checkForUpdates(userInitiated: true)
         case .checking, .downloading, .verifying, .installing:
@@ -304,8 +372,6 @@ final class ProxLockUpdater {
         guard !isLaunchingSwapper else { return }
         switch state {
         case .checking, .downloading, .verifying, .installing:
-            return
-        case .available where !userInitiated:
             return
         case .idle, .upToDate, .available, .failed:
             break
@@ -332,11 +398,11 @@ final class ProxLockUpdater {
             }
 
             do {
-                let manifest = try await Self.fetchManifest()
+                let manifest = try await self.fetchManifest()
                 try Task.checkCancellation()
                 guard self.taskGeneration == gen else { return }
 
-                switch manifest.validateForInstall(
+                switch manifest?.validateForInstall(
                     currentVersion: installedVersion,
                     currentBuild: installedBuild,
                     hostOSVersion: hostOS,
@@ -344,8 +410,8 @@ final class ProxLockUpdater {
                 ) {
                 case .success(let validated):
                     self.state = .available(validated.manifest)
-                case .failure(.notNewer):
-                    self.state = userInitiated ? .upToDate : .idle
+                case nil, .failure(.notNewer):
+                    self.state = .upToDate
                 case .failure(let error):
                     if userInitiated {
                         self.state = .failed(error.localizedDescription)
@@ -369,25 +435,23 @@ final class ProxLockUpdater {
         }
     }
 
-    private func installUpdate(_ release: ProxLockReleaseManifest) {
+    private func installUpdate(_ release: ProxLockReleaseManifest, automatically: Bool) {
         guard !isLaunchingSwapper else { return }
 
         let targetAppURL: URL
         do {
-            targetAppURL = try Self.validateInstallTargetBundle()
+            targetAppURL = try installSteps.findInstalledApp()
         } catch {
             state = .failed(error.localizedDescription)
             return
         }
 
-        let hostOS = Self.currentHostOSVersion
-        let requiredArch = Self.requiredHostArchitecture
         let validated: ValidatedProxLockRelease
         switch release.validateForInstall(
             currentVersion: currentVersion,
             currentBuild: currentBuild,
-            hostOSVersion: hostOS,
-            requiredArch: requiredArch
+            hostOSVersion: Self.currentHostOSVersion,
+            requiredArch: Self.requiredHostArchitecture
         ) {
         case .success(let ok):
             validated = ok
@@ -400,11 +464,14 @@ final class ProxLockUpdater {
         taskGeneration &+= 1
         let gen = taskGeneration
         activeTask?.cancel()
+        automaticInstall = automatically ? release : nil
+        let steps = installSteps
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
                 if self.taskGeneration == gen {
                     self.activeTask = nil
+                    self.automaticInstall = nil
                 }
             }
 
@@ -421,11 +488,7 @@ final class ProxLockUpdater {
                 stagingDir = dir
                 let zipURL = dir.appendingPathComponent("update.zip", isDirectory: false)
 
-                try await Self.downloadReleaseArchive(
-                    from: validated.downloadURL,
-                    to: zipURL,
-                    expectedMaxBytes: release.sizeBytes
-                ) { [weak self] fraction in
+                try await steps.download(validated, zipURL) { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         guard let self,
                               self.taskGeneration == gen,
@@ -441,36 +504,25 @@ final class ProxLockUpdater {
 
                 self.state = .verifying(release)
                 let stagedAppURL = try await Task.detached(priority: .userInitiated) {
-                    try Self.verifyAndExtractUpdate(
-                        zipURL: zipURL,
-                        stagingDir: dir,
-                        validated: validated,
-                        hostOSVersion: hostOS,
-                        requiredArch: requiredArch
-                    )
+                    try steps.verify(validated, zipURL, dir)
                 }.value
                 try Task.checkCancellation()
                 guard self.taskGeneration == gen, !self.isLaunchingSwapper else { return }
+                if automatically, !(self.installsAutomatically && self.canRestart()) {
+                    self.state = .available(release) // the moment has passed, so try again later
+                    return
+                }
 
                 self.isLaunchingSwapper = true
                 self.state = .installing(release)
 
                 // Spawn detached swap helper FIRST (it waits for our PID to exit before touching
                 // TARGET) so a spawn failure never leaves ProxLock's lock engine stopped.
-                try Self.spawnDetachedSwapHelper(
-                    parentPid: ProcessInfo.processInfo.processIdentifier,
-                    stagedApp: stagedAppURL,
-                    targetApp: targetAppURL,
-                    stagingDir: dir
-                )
+                try steps.launchSwapper(stagedAppURL, targetAppURL, dir)
                 handedOff = true
                 self.onPrepareTerminate()
                 self.logger.info("Handed off update v\(release.version, privacy: .public) to detached swapper")
-
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(1500)) {
-                    Darwin._exit(0)
-                }
-                NSApp.terminate(nil)
+                steps.quit()
             } catch is CancellationError {
                 guard self.taskGeneration == gen else { return }
                 self.isLaunchingSwapper = false
@@ -478,14 +530,15 @@ final class ProxLockUpdater {
             } catch {
                 guard self.taskGeneration == gen else { return }
                 self.isLaunchingSwapper = false
-                self.state = .failed(error.localizedDescription)
+                // Losing the connection is no news during an automatic update: it is tried again later.
+                self.state = automatically && error is URLError ? .available(release) : .failed(error.localizedDescription)
             }
         }
     }
 
     // MARK: - Network Helpers (Strict HTTPS Pinning)
 
-    private nonisolated static func makePinnedConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+    nonisolated static func makePinnedConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
@@ -496,9 +549,12 @@ final class ProxLockUpdater {
         return config
     }
 
-    private nonisolated static func fetchManifest() async throws -> ProxLockReleaseManifest {
+    /// Returns `nil` when no release is published: GitHub then answers 404 for the manifest.
+    nonisolated static func fetchManifest(
+        configuration: URLSessionConfiguration = ProxLockUpdater.makePinnedConfiguration(timeout: 15)
+    ) async throws -> ProxLockReleaseManifest? {
         let delegate = PinnedGitHubSessionDelegate(maxBytes: Int64(Self.maxManifestBytes))
-        let session = URLSession(configuration: makePinnedConfiguration(timeout: 15), delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: ProxLockReleaseManifest.manifestURL)
@@ -510,6 +566,7 @@ final class ProxLockUpdater {
         guard let http = response as? HTTPURLResponse else {
             throw ProxLockUpdateError.networkFailure("Invalid update server response.")
         }
+        guard http.statusCode != 404 else { return nil }
         guard (200...299).contains(http.statusCode) else {
             throw ProxLockUpdateError.networkFailure("Update check failed (HTTP \(http.statusCode)).")
         }
@@ -534,7 +591,7 @@ final class ProxLockUpdater {
         }
     }
 
-    private nonisolated static func downloadReleaseArchive(
+    nonisolated static func downloadReleaseArchive(
         from url: URL,
         to destinationURL: URL,
         expectedMaxBytes: Int64,
@@ -556,14 +613,16 @@ final class ProxLockUpdater {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("ProxLock-Updater", forHTTPHeaderField: "User-Agent")
 
+        // Created up front: starting a task in a session that a cancellation already closed would crash.
+        let task = session.downloadTask(with: request)
         _ = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
                 delegate.setContinuation(continuation)
-                let task = session.downloadTask(with: request)
                 task.resume()
             }
         } onCancel: {
-            session.invalidateAndCancel()
+            delegate.completeDownload(with: .failure(CancellationError()))
+            task.cancel()
         }
     }
 
@@ -646,8 +705,7 @@ final class ProxLockUpdater {
         zipURL: URL,
         stagingDir: URL,
         validated: ValidatedProxLockRelease,
-        hostOSVersion: String,
-        requiredArch: String
+        hostOSVersion: String
     ) throws -> URL {
         let release = validated.manifest
 
@@ -673,8 +731,7 @@ final class ProxLockUpdater {
             withIntermediateDirectories: false,
             attributes: [.posixPermissions: NSNumber(value: 0o700)]
         )
-        let dittoResult = try runTool(executable: "/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
-        guard dittoResult.exitCode == 0 else {
+        guard try runTool("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path]) == 0 else {
             throw ProxLockUpdateError.toolFailed("Archive extraction failed.")
         }
 
@@ -707,16 +764,14 @@ final class ProxLockUpdater {
             throw ProxLockUpdateError.verificationFailed("Update requires macOS \(minSys) or newer.")
         }
 
-        // 6) Verify Mach-O arm64 slice via lipo -archs
+        // 6) Verify Mach-O arm64 slice
         let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
         let execURL = macOSDir.appendingPathComponent(ProxLockReleaseManifest.expectedExecutableName, isDirectory: false)
         guard isRealDirectory(macOSDir), isRealRegularFile(execURL) else {
             throw ProxLockUpdateError.verificationFailed("Extracted app is missing executable.")
         }
-        let lipoResult = try runTool(executable: "/usr/bin/lipo", arguments: ["-archs", execURL.path])
-        let slices = Set(lipoResult.stdout.split(whereSeparator: \.isWhitespace).map(String.init))
-        guard lipoResult.exitCode == 0, slices.contains(requiredArch) else {
-            throw ProxLockUpdateError.verificationFailed("Update binary lacks required \(requiredArch) slice.")
+        guard containsARM64Code(execURL) else {
+            throw ProxLockUpdateError.verificationFailed("Update binary lacks required arm64 slice.")
         }
 
         // 7) Cryptographic Apple-anchored signature verification via Security.framework:
@@ -726,13 +781,12 @@ final class ProxLockUpdater {
         try verifyCryptographicCodeSignature(of: stagedApp)
 
         // Defense-in-depth strict deep verification via codesign CLI.
-        let verifyResult = try runTool(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path])
-        guard verifyResult.exitCode == 0 else {
+        guard try runTool("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", stagedApp.path]) == 0 else {
             throw ProxLockUpdateError.verificationFailed("Code signature integrity verification failed.")
         }
 
         // 8) Strip quarantine attribute if present
-        _ = try? runTool(executable: "/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
+        _ = try? runTool("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedApp.path])
 
         return stagedApp
     }
@@ -877,50 +931,24 @@ final class ProxLockUpdater {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    private struct ToolOutput: Sendable {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
+    /// Reads the Mach-O header directly: `/usr/bin/lipo` only works with Apple's developer tools installed.
+    nonisolated static func containsARM64Code(_ executable: URL) -> Bool {
+        let architectures = CFBundleCopyExecutableArchitecturesForURL(executable as CFURL) as? [Int]
+        return architectures?.contains(kCFBundleExecutableArchitectureARM64) ?? false
     }
 
-    private nonisolated static func runTool(executable: String, arguments: [String]) throws -> ToolOutput {
+    /// Runs a tool that ships with macOS and returns its exit code.
+    private nonisolated static func runTool(_ executable: String, arguments: [String]) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         process.standardInput = FileHandle.nullDevice
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
-
-        let group = DispatchGroup()
-        final class DataBox: @unchecked Sendable { var data = Data() }
-        let outBox = DataBox()
-        let errBox = DataBox()
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
         process.waitUntilExit()
-        group.wait()
-
-        return ToolOutput(
-            exitCode: process.terminationStatus,
-            stdout: String(decoding: outBox.data, as: UTF8.self),
-            stderr: String(decoding: errBox.data, as: UTF8.self)
-        )
+        return process.terminationStatus
     }
 
     private static func openBoundedDiagnosticLogFD() -> Int32 {

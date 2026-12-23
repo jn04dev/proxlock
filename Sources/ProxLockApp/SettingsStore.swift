@@ -6,6 +6,7 @@ import ServiceManagement
 /// in `UserDefaults`. Never stores passwords or secrets.
 final class SettingsStore: Sendable {
     private static let configKey = "com.jn04dev.proxlock.config.v1"
+    private static let autoUpdateKey = "com.jn04dev.proxlock.autoUpdate"
 
     func loadConfig() -> ProxLockConfig {
         guard let data = UserDefaults.standard.data(forKey: Self.configKey) else {
@@ -23,6 +24,14 @@ final class SettingsStore: Sendable {
             return
         }
         UserDefaults.standard.set(data, forKey: Self.configKey)
+    }
+
+    var isAutoUpdateEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.autoUpdateKey)
+    }
+
+    func setAutoUpdate(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.autoUpdateKey)
     }
 
     var isLaunchAtLoginEnabled: Bool {

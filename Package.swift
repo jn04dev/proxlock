@@ -51,6 +51,10 @@ let package = Package(
             dependencies: ["ProxLockCore"]
         ),
         .testTarget(
+            name: "ProxLockAppTests",
+            dependencies: ["ProxLockApp", "ProxLockCore"]
+        ),
+        .testTarget(
             name: "ProxLockUITests",
             dependencies: ["ProxLockUI", "ProxLockCore"],
             linkerSettings: [

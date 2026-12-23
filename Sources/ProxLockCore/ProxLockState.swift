@@ -119,6 +119,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
     public let consecutiveUnconfirmedUnlockAttempts: Int
     public let isAutoUnlockLockedOut: Bool
     public let isActivitySuppressed: Bool
+    public let typedPasswordDidNotUnlock: Bool
     public let config: ProxLockConfig
 
     public init(
@@ -133,6 +134,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
         consecutiveUnconfirmedUnlockAttempts: Int,
         isAutoUnlockLockedOut: Bool,
         isActivitySuppressed: Bool,
+        typedPasswordDidNotUnlock: Bool = false,
         config: ProxLockConfig
     ) {
         self.state = state
@@ -146,6 +148,7 @@ public struct ProxLockSnapshot: Equatable, Sendable {
         self.consecutiveUnconfirmedUnlockAttempts = consecutiveUnconfirmedUnlockAttempts
         self.isAutoUnlockLockedOut = isAutoUnlockLockedOut
         self.isActivitySuppressed = isActivitySuppressed
+        self.typedPasswordDidNotUnlock = typedPasswordDidNotUnlock
         self.config = config
     }
 }

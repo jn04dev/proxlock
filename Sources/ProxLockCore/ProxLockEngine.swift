@@ -10,6 +10,8 @@ public struct ProxLockEngine: Sendable {
     private static let lockFailureRetryBackoffSeconds: TimeInterval = 30.0
     public static let backoffResumeGraceSeconds: TimeInterval = 10.0
     public static let backoffFreshSampleWindowSeconds: TimeInterval = 5.0
+    /// macOS unlocks within a second or two of the right password, so a later unlock was done by hand.
+    static let typedPasswordUnlockWindowSeconds: TimeInterval = 4.0
 
     public private(set) var config: ProxLockConfig
     public private(set) var state: ProxLockState
@@ -22,7 +24,11 @@ public struct ProxLockEngine: Sendable {
     public private(set) var requireDepartureBeforeNextUnlock: Bool
     public private(set) var consecutiveUnconfirmedUnlockAttempts: Int
     public private(set) var isActivitySuppressed: Bool
+    /// ProxLock typed the saved password but the Mac was then unlocked by hand. Kept until the
+    /// password is updated or an unlock works, because the popover can't be opened while locked.
+    public private(set) var typedPasswordDidNotUnlock = false
 
+    private var passwordTypedAt: Date?
     private var lockedOrigin: LockedOrigin
     private var pendingProxLockAttributionUntil: Date?
     private var lockRetrySuppressedUntil: Date?
@@ -85,6 +91,7 @@ public struct ProxLockEngine: Sendable {
             consecutiveUnconfirmedUnlockAttempts: consecutiveUnconfirmedUnlockAttempts,
             isAutoUnlockLockedOut: isAutoUnlockLockedOut,
             isActivitySuppressed: isActivitySuppressed,
+            typedPasswordDidNotUnlock: typedPasswordDidNotUnlock,
             config: config
         )
     }
@@ -139,8 +146,8 @@ public struct ProxLockEngine: Sendable {
         case let .bluetoothStateChanged(newState, now):
             handleBluetoothStateChanged(newState, at: now, effects: &effects)
 
-        case .systemWillSleep:
-            handleSystemWillSleep(effects: &effects)
+        case let .systemWillSleep(now):
+            handleSystemWillSleep(at: now, effects: &effects)
 
         case let .systemDidWake(now, newSessionState):
             handleSystemDidWake(at: now, sessionState: newSessionState, effects: &effects)
@@ -384,6 +391,8 @@ public struct ProxLockEngine: Sendable {
             }
             rssiFilter.reset()
             departureBelowThresholdSince = nil
+            // `.screenLocked` can arrive before the next tick, so restart the window here as well.
+            signalReferenceTime = now
             isActivitySuppressed = false
             updateScanMode(.stopped, effects: &effects)
             return
@@ -512,6 +521,10 @@ public struct ProxLockEngine: Sendable {
 
     private mutating func handleScreenUnlocked(at now: Date, effects: inout [ProxLockEffect]) {
         sessionState = .unlocked
+        if let typedAt = passwordTypedAt {
+            typedPasswordDidNotUnlock = now.timeIntervalSince(typedAt) >= Self.typedPasswordUnlockWindowSeconds
+            passwordTypedAt = nil
+        }
         pendingProxLockAttributionUntil = nil
         manualLockAwaitingDeparture = false
         requireDepartureBeforeNextUnlock = false
@@ -548,13 +561,15 @@ public struct ProxLockEngine: Sendable {
             return
         }
         activeUnlockAttemptID = nil
+        if success {
+            passwordTypedAt = now
+        }
 
         if sessionState == .unlocked {
             handleScreenUnlocked(at: now, effects: &effects)
             return
         }
 
-        _ = success
         recordUnconfirmedUnlockAndEnterCooldown(at: now)
         reconcileScanMode(userIdleSeconds: nil, at: now, effects: &effects)
     }
@@ -568,6 +583,8 @@ public struct ProxLockEngine: Sendable {
     }
 
     private mutating func handlePasswordUpdated(at now: Date, effects: inout [ProxLockEffect]) {
+        passwordTypedAt = nil
+        typedPasswordDidNotUnlock = false
         consecutiveUnconfirmedUnlockAttempts = 0
         requireDepartureBeforeNextUnlock = false
         if case .unlockCooldown = state {
@@ -589,7 +606,7 @@ public struct ProxLockEngine: Sendable {
         bluetoothState = newState
 
         if newState != .poweredOn {
-            abortIfUnlocking(&effects)
+            interruptUnlock(at: now, effects: &effects)
             rssiFilter.reset()
             departureBelowThresholdSince = nil
             backoffResumeGraceUntil = nil
@@ -611,9 +628,9 @@ public struct ProxLockEngine: Sendable {
         }
     }
 
-    private mutating func handleSystemWillSleep(effects: inout [ProxLockEffect]) {
+    private mutating func handleSystemWillSleep(at now: Date, effects: inout [ProxLockEffect]) {
         isSystemSleeping = true
-        abortIfUnlocking(&effects)
+        interruptUnlock(at: now, effects: &effects)
         rssiFilter.reset()
         departureBelowThresholdSince = nil
         backoffResumeGraceUntil = nil
@@ -658,6 +675,7 @@ public struct ProxLockEngine: Sendable {
                 state = .lockedManually
             }
         case .unlocked:
+            passwordTypedAt = nil
             manualLockAwaitingDeparture = false
             requireDepartureBeforeNextUnlock = false
             consecutiveUnconfirmedUnlockAttempts = 0
@@ -824,6 +842,14 @@ public struct ProxLockEngine: Sendable {
             activeUnlockAttemptID = nil
             effects.append(.abortUnlock)
         }
+    }
+
+    /// Bluetooth dropping or the Mac sleeping mid-attempt says nothing about the password, so it is
+    /// not counted as a failed attempt. The cooldown still limits how soon ProxLock types again.
+    private mutating func interruptUnlock(at now: Date, effects: inout [ProxLockEffect]) {
+        guard case .unlocking = state else { return }
+        abortIfUnlocking(&effects)
+        state = .unlockCooldown(until: now.addingTimeInterval(config.unlockCooldownSeconds))
     }
 
     private mutating func reconcileScanMode(

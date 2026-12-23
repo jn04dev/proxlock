@@ -604,4 +604,108 @@ struct ProxLockEngineTests {
         #expect(engine.state == .scanning)
         #expect(resumeEffects.contains(.setScanMode(.reconnect)))
     }
+
+    @Test("Off-console time does not disarm Manual-Lock Guard when screenIsLocked arrives before the next tick")
+    func offConsoleThenLockNotificationKeepsManualLockGuard() {
+        var engine = makeConfiguredEngine()
+        engine.handle(.screenLocked(at: t0.addingTimeInterval(1)))
+        #expect(engine.manualLockAwaitingDeparture)
+
+        for second in 2...64 {
+            engine.handle(.tick(at: t0.addingTimeInterval(Double(second)), userIdleSeconds: 2, sessionState: .offConsole))
+        }
+        engine.handle(.screenLocked(at: t0.addingTimeInterval(65)))
+        engine.handle(.tick(at: t0.addingTimeInterval(65.5), userIdleSeconds: 2, sessionState: .locked))
+        #expect(engine.manualLockAwaitingDeparture)
+
+        let effects = engine.handle(.rssiSample(rssi: -55, at: t0.addingTimeInterval(66)))
+        #expect(!containsAttemptUnlock(effects))
+    }
+
+    /// Walks away at +1s, is locked by ProxLock at +4s and starts unlocking on return at +10s.
+    private func makeUnlockingEngine() throws -> (engine: ProxLockEngine, attemptID: UUID) {
+        var engine = makeConfiguredEngine()
+        engine.handle(.rssiSample(rssi: -85, at: t0.addingTimeInterval(1)))
+        engine.handle(.tick(at: t0.addingTimeInterval(1), userIdleSeconds: 10, sessionState: .unlocked))
+        engine.handle(.tick(at: t0.addingTimeInterval(4), userIdleSeconds: 13, sessionState: .unlocked))
+        engine.handle(.screenLocked(at: t0.addingTimeInterval(4.2)))
+        let effects = engine.handle(.rssiSample(rssi: -55, at: t0.addingTimeInterval(10)))
+        return (engine, try #require(firstAttemptUnlockID(in: effects)))
+    }
+
+    @Test("Bluetooth reset during an unlock cools down, then unlocks without counting a failed attempt")
+    func bluetoothResetDuringUnlockRecovers() throws {
+        var (engine, _) = try makeUnlockingEngine()
+
+        let resetEffects = engine.handle(.bluetoothStateChanged(.resetting, at: t0.addingTimeInterval(10.5)))
+        #expect(resetEffects.contains(.abortUnlock))
+        #expect(engine.state == .unlockCooldown(until: t0.addingTimeInterval(20.5)))
+
+        engine.handle(.bluetoothStateChanged(.poweredOn, at: t0.addingTimeInterval(12)))
+        let early = engine.handle(.rssiSample(rssi: -55, at: t0.addingTimeInterval(13)))
+        #expect(!containsAttemptUnlock(early))
+        #expect(engine.consecutiveUnconfirmedUnlockAttempts == 0)
+
+        let afterCooldown = engine.handle(.tick(at: t0.addingTimeInterval(21), userIdleSeconds: 30, sessionState: .locked))
+        #expect(containsAttemptUnlock(afterCooldown))
+    }
+
+    @Test("Sleep during an unlock does not turn ProxLock's own lock into a manual one")
+    func sleepDuringUnlockKeepsLockOrigin() throws {
+        var (engine, _) = try makeUnlockingEngine()
+
+        engine.handle(.systemWillSleep(at: t0.addingTimeInterval(10.5)))
+        engine.handle(.systemDidWake(at: t0.addingTimeInterval(60), sessionState: .locked))
+        #expect(!engine.manualLockAwaitingDeparture)
+
+        engine.handle(.tick(at: t0.addingTimeInterval(61), userIdleSeconds: 60, sessionState: .locked))
+        #expect(engine.state == .lockedByProxLock)
+        let effects = engine.handle(.rssiSample(rssi: -55, at: t0.addingTimeInterval(62)))
+        #expect(containsAttemptUnlock(effects))
+    }
+
+    @Test("A typed password that did not unlock is still reported after unlocking by hand")
+    func typedPasswordFailureSurvivesManualUnlock() throws {
+        var (engine, attemptID) = try makeUnlockingEngine()
+        engine.handle(.unlockCompleted(attemptID: attemptID, success: true, at: t0.addingTimeInterval(11)))
+        #expect(!engine.snapshot.typedPasswordDidNotUnlock)
+
+        engine.handle(.screenUnlocked(at: t0.addingTimeInterval(16)))
+        engine.handle(.tick(at: t0.addingTimeInterval(17), userIdleSeconds: 1, sessionState: .unlocked))
+        #expect(engine.snapshot.typedPasswordDidNotUnlock)
+
+        engine.handle(.passwordUpdated(at: t0.addingTimeInterval(30)))
+        #expect(!engine.snapshot.typedPasswordDidNotUnlock)
+    }
+
+    @Test("A working unlock, or an attempt that never typed, does not blame the saved password")
+    func workingUnlockDoesNotBlamePassword() throws {
+        var (working, workingID) = try makeUnlockingEngine()
+        working.handle(.unlockCompleted(attemptID: workingID, success: true, at: t0.addingTimeInterval(11)))
+        working.handle(.screenUnlocked(at: t0.addingTimeInterval(12.5)))
+        #expect(!working.snapshot.typedPasswordDidNotUnlock)
+
+        var (notTyped, notTypedID) = try makeUnlockingEngine()
+        notTyped.handle(.unlockCompleted(attemptID: notTypedID, success: false, at: t0.addingTimeInterval(11)))
+        notTyped.handle(.screenUnlocked(at: t0.addingTimeInterval(40)))
+        #expect(!notTyped.snapshot.typedPasswordDidNotUnlock)
+    }
+
+    @Test("A later working unlock clears an earlier typed-password failure")
+    func laterWorkingUnlockClearsPasswordFailure() throws {
+        var (engine, attemptID) = try makeUnlockingEngine()
+        engine.handle(.unlockCompleted(attemptID: attemptID, success: true, at: t0.addingTimeInterval(11)))
+        engine.handle(.screenUnlocked(at: t0.addingTimeInterval(20)))
+        #expect(engine.snapshot.typedPasswordDidNotUnlock)
+
+        engine.handle(.rssiSample(rssi: -85, at: t0.addingTimeInterval(100)))
+        engine.handle(.tick(at: t0.addingTimeInterval(100), userIdleSeconds: 60, sessionState: .unlocked))
+        engine.handle(.tick(at: t0.addingTimeInterval(103), userIdleSeconds: 63, sessionState: .unlocked))
+        engine.handle(.screenLocked(at: t0.addingTimeInterval(103.2)))
+        let effects = engine.handle(.rssiSample(rssi: -55, at: t0.addingTimeInterval(110)))
+        let secondID = try #require(firstAttemptUnlockID(in: effects))
+        engine.handle(.unlockCompleted(attemptID: secondID, success: true, at: t0.addingTimeInterval(111)))
+        engine.handle(.screenUnlocked(at: t0.addingTimeInterval(112)))
+        #expect(!engine.snapshot.typedPasswordDidNotUnlock)
+    }
 }

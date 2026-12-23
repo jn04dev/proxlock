@@ -98,6 +98,32 @@ struct ProxLockEngineTests {
         #expect(!engine.manualLockAwaitingDeparture)
     }
 
+    @Test("A screen saver lock that macOS confirms after 6 seconds is still ProxLock's own, an instant lock is not",
+          arguments: [(WalkAwayAction.screensaver, ProxLockState.lockedByProxLock), (.instantLockAndSleep, .lockedManually)])
+    func slowScreenSaverLockAttribution(action: WalkAwayAction, expected: ProxLockState) {
+        var engine = makeConfiguredEngine(lockDelay: 3.0, activityGuard: false, walkAwayAction: action)
+        engine.handle(.rssiSample(rssi: -82, at: t0.addingTimeInterval(1)))
+        for second in 1...10 {
+            engine.handle(.tick(at: t0.addingTimeInterval(TimeInterval(second)), userIdleSeconds: 10, sessionState: .unlocked))
+            if second == 4 { #expect(engine.state == .lockedByProxLock) }
+        }
+        engine.handle(.screenLocked(at: t0.addingTimeInterval(10.2)))
+        #expect(engine.state == expected)
+        #expect(engine.manualLockAwaitingDeparture == (expected == .lockedManually))
+    }
+
+    @Test("A screen saver that never locks the Mac stops counting as a lock after 10 seconds")
+    func screenSaverAttributionExpires() {
+        var engine = makeConfiguredEngine(lockDelay: 3.0, activityGuard: false, walkAwayAction: .screensaver)
+        engine.handle(.rssiSample(rssi: -82, at: t0.addingTimeInterval(1)))
+        for second in [1.0, 4, 14] {
+            engine.handle(.tick(at: t0.addingTimeInterval(second), userIdleSeconds: 10, sessionState: .unlocked))
+        }
+        #expect(engine.state == .lockedByProxLock)
+        engine.handle(.tick(at: t0.addingTimeInterval(14.5), userIdleSeconds: 10, sessionState: .unlocked))
+        #expect(engine.state == .scanning)
+    }
+
     @Test("Brief RSSI dip recovers during away grace without locking")
     func briefDipRecoversDuringAwayGrace() {
         var engine = makeConfiguredEngine(lockDelay: 3.0)

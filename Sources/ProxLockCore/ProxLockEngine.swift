@@ -7,6 +7,8 @@ public struct ProxLockEngine: Sendable {
     }
 
     private static let lockAttributionWindowSeconds: TimeInterval = 5.0
+    /// macOS can lock up to 5 seconds after the screen saver starts, and ProxLock waits 8 seconds for it.
+    private static let screenSaverLockAttributionWindowSeconds: TimeInterval = 10.0
     private static let lockFailureRetryBackoffSeconds: TimeInterval = 30.0
     public static let backoffResumeGraceSeconds: TimeInterval = 10.0
     public static let backoffFreshSampleWindowSeconds: TimeInterval = 5.0
@@ -800,7 +802,11 @@ public struct ProxLockEngine: Sendable {
                 manualLockAwaitingDeparture = false
                 requireDepartureBeforeNextUnlock = false
                 departureBelowThresholdSince = nil
-                pendingProxLockAttributionUntil = now.addingTimeInterval(Self.lockAttributionWindowSeconds)
+                pendingProxLockAttributionUntil = now.addingTimeInterval(
+                    config.walkAwayAction == .screensaver
+                        ? Self.screenSaverLockAttributionWindowSeconds
+                        : Self.lockAttributionWindowSeconds
+                )
                 state = .lockedByProxLock
                 effects.append(.lockScreen(config.walkAwayAction))
             }

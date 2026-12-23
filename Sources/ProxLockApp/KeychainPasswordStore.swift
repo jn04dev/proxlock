@@ -10,6 +10,7 @@ enum KeychainPasswordError: Error, Equatable, Sendable {
     case itemNotFound
     case interactionNotAllowed
     case unexpectedItemOwner
+    case ambiguousItems
     case accessControlCreationFailed(OSStatus)
     case unexpectedPayload
     case osStatus(OSStatus)
@@ -26,6 +27,8 @@ enum KeychainPasswordError: Error, Equatable, Sendable {
             return "Login Keychain requires unlock or app authorization; unlock manually to continue."
         case .unexpectedItemOwner:
             return "The saved Keychain item belongs to another app or ProxLock build. Delete it in Keychain Access first."
+        case .ambiguousItems:
+            return "More than one Keychain item matches ProxLock's saved password. Delete them in Keychain Access first."
         case let .accessControlCreationFailed(status):
             return "Could not create exclusive Keychain ACL (OSStatus \(status))."
         case .unexpectedPayload:
@@ -46,8 +49,10 @@ enum KeychainPasswordError: Error, Equatable, Sendable {
 /// - New items are created with an explicit `SecAccess` ACL granting access ONLY to this running
 ///   ProxLock executable (`SecTrustedApplicationCreateFromPath(nil, ...)`).
 /// - Saving always deletes the previous item and adds a new one with a fresh ACL, so a password is
-///   never written into an item whose ACL another app could have loosened. macOS refuses the delete
-///   (`errSecInvalidOwnerEdit`) when the item does not list ProxLock as a trusted app.
+///   never written into an item whose ACL another app could have loosened.
+/// - Only that exact item is deleted, by reference. macOS compares its trusted apps with ProxLock's
+///   code signature and refuses the delete (`errSecInvalidOwnerEdit`) when ProxLock is not one of
+///   them. An item open to every app says nothing about its owner, so ProxLock refuses that itself.
 /// - Background reads pass `LAContext.interactionNotAllowed = true` and `kSecUseAuthenticationUIFail`
 ///   so Keychain prompts cannot hang behind the lock screen.
 /// - Owned buffers (`utf8Bytes`, `NSMutableData`, `SecureBytes`) are zeroed via `memset_s`.
@@ -59,10 +64,16 @@ final class KeychainPasswordStore: Sendable {
 
     private let service: String
     private let account: String
+    private let openKeychain: @Sendable () throws -> SecKeychain
 
-    init(service: String = KeychainPasswordStore.serviceName, account: String = NSUserName()) {
+    init(
+        service: String = KeychainPasswordStore.serviceName,
+        account: String = NSUserName(),
+        openKeychain: @escaping @Sendable () throws -> SecKeychain = KeychainPasswordStore.defaultKeychain
+    ) {
         self.service = service
         self.account = account
+        self.openKeychain = openKeychain
     }
 
     func hasPassword() -> Bool {
@@ -160,7 +171,9 @@ final class KeychainPasswordStore: Sendable {
     }
 
     func deletePassword() throws {
-        let query = try loginKeychainBaseQuery()
+        guard let item = try Self.soleOwnedItem(in: matchingItems()) else { return }
+        var query = try loginKeychainBaseQuery()
+        query[kSecValueRef as String] = item
         let status = SecItemDelete(query as CFDictionary)
         guard status != errSecInvalidOwnerEdit else {
             throw KeychainPasswordError.unexpectedItemOwner
@@ -172,12 +185,60 @@ final class KeychainPasswordStore: Sendable {
 
     // MARK: - Login Keychain & ACL Helpers
 
-    private func loginKeychainBaseQuery() throws -> [String: Any] {
-        var defaultKeychain: SecKeychain?
-        let status = SecKeychainCopyDefault(&defaultKeychain)
-        guard status == errSecSuccess, let kc = defaultKeychain else {
+    private func matchingItems() throws -> [SecKeychainItem] {
+        var query = try loginKeychainBaseQuery()
+        query[kSecReturnRef as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status != errSecItemNotFound else { return [] }
+        guard status == errSecSuccess else {
             throw KeychainPasswordError.osStatus(status)
         }
+        guard let items = result as? [SecKeychainItem] else {
+            throw KeychainPasswordError.unexpectedPayload
+        }
+        return items
+    }
+
+    /// The one item that may be deleted, or `nil` when there is none.
+    static func soleOwnedItem(in items: [SecKeychainItem]) throws -> SecKeychainItem? {
+        guard items.count <= 1 else {
+            throw KeychainPasswordError.ambiguousItems
+        }
+        guard let item = items.first else { return nil }
+
+        var access: SecAccess?
+        let status = SecKeychainItemCopyAccess(item, &access)
+        guard status == errSecSuccess, let access else {
+            throw KeychainPasswordError.osStatus(status)
+        }
+        let readACLs = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt) as? [SecACL] ?? []
+        guard !readACLs.isEmpty, readACLs.allSatisfy(namesTrustedApps) else {
+            throw KeychainPasswordError.unexpectedItemOwner
+        }
+        return item
+    }
+
+    private static func namesTrustedApps(_ acl: SecACL) -> Bool {
+        var apps: CFArray? // stays nil when every app is allowed
+        var description: CFString?
+        var prompt = SecKeychainPromptSelector()
+        return SecACLCopyContents(acl, &apps, &description, &prompt) == errSecSuccess && apps != nil
+    }
+
+    static func defaultKeychain() throws -> SecKeychain {
+        var defaultKeychain: SecKeychain?
+        let status = SecKeychainCopyDefault(&defaultKeychain)
+        guard status == errSecSuccess, let defaultKeychain else {
+            throw KeychainPasswordError.osStatus(status)
+        }
+        return defaultKeychain
+    }
+
+    private func loginKeychainBaseQuery() throws -> [String: Any] {
+        let kc = try openKeychain()
         return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

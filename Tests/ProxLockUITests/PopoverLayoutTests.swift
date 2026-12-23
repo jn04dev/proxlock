@@ -20,6 +20,7 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     var savedConfigs: [ProxLockConfig] = []
     /// What the popover asked for during a drag, in order.
     var dragLog: [String] = []
+    var passwordSaveError: (any Error)?
 
     init(
         snapshot: ProxLockSnapshot,
@@ -61,7 +62,13 @@ private final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     func setPauseMode(until: Date?, active: Bool) {}
     func setLaunchAtLogin(_ enabled: Bool) throws { isLaunchAtLoginEnabled = enabled }
     func setAutoUpdate(_ enabled: Bool) { isAutoUpdateEnabled = enabled }
-    func saveLoginPassword(utf8Bytes: inout [UInt8]) throws { hasSavedPassword = true }
+    func saveLoginPassword(utf8Bytes: inout [UInt8]) throws {
+        if let passwordSaveError {
+            hasSavedPassword = false // the old password is deleted before the new one is added
+            throw passwordSaveError
+        }
+        hasSavedPassword = true
+    }
     func clearLoginPassword() throws { hasSavedPassword = false }
     func openBluetoothSettings() { bluetoothSettingsOpenCount += 1 }
     func openBluetoothPrivacySettings() { bluetoothPrivacySettingsOpenCount += 1 }
@@ -531,6 +538,26 @@ struct PopoverLayoutTests {
         #expect(coordinator.savedConfigs.last?.lockThreshold == -80)
         vc.lockSlider.onDragEnded?()
         #expect(coordinator.dragLog == ["begin", "save", "end", "end"])
+    }
+
+    @Test("A failed password save shows that no password is left, before the alert appears")
+    func failedPasswordSaveUpdatesPopover() {
+        let (vc, coordinator) = Self.makeExpandedPopover()
+        #expect(vc.pwChip.tone == .ready)
+        #expect(vc.clearPasswordButton.isDescendant(of: vc.view))
+
+        coordinator.passwordSaveError = CocoaError(.fileWriteUnknown)
+        var alerts: [(title: String, chip: StatusChipButton.HealthTone, canClear: Bool)] = []
+        vc.showErrorAlert = { title, _ in
+            alerts.append((title, vc.pwChip.tone, vc.clearPasswordButton.isDescendant(of: vc.view)))
+        }
+        var bytes = Array("new password".utf8)
+        vc.savePassword(utf8Bytes: &bytes)
+
+        #expect(alerts.count == 1)
+        #expect(alerts.first?.title == "Keychain Save Failed")
+        #expect(alerts.first?.chip == .attention)
+        #expect(alerts.first?.canClear == false)
     }
 
     /// Stands in for AppKit's own mouse tracking, which can't run inside the test process: it stops the

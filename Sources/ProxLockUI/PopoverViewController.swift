@@ -708,6 +708,9 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         let title: String
     }
 
+    /// Replaced in tests, which can't dismiss a modal alert.
+    var showErrorAlert: @MainActor (_ title: String, _ message: String) -> Void = PopoverViewController.runErrorAlert
+
     private var isSyncingControls = false
     /// Limits when the current slider drag began, and what they become if it is released now.
     private var thresholdDrag: (start: ProxLockConfig, preview: ProxLockConfig)?
@@ -1707,11 +1710,15 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
         var utf8Bytes = Array(field.stringValue.utf8)
         field.stringValue = ""
         defer { SecureBytes.wipeArray(&utf8Bytes) }
+        savePassword(utf8Bytes: &utf8Bytes)
+    }
 
+    func savePassword(utf8Bytes: inout [UInt8]) {
         do {
             try coordinator.saveLoginPassword(utf8Bytes: &utf8Bytes)
             render(snapshot: coordinator.snapshot)
         } catch {
+            render(snapshot: coordinator.snapshot) // the previous password may already be gone
             presentErrorAlert(title: "Keychain Save Failed", message: coordinator.describeError(error))
         }
     }
@@ -1734,6 +1741,10 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     }
 
     private func presentErrorAlert(title: String, message: String) {
+        showErrorAlert(title, message)
+    }
+
+    private static func runErrorAlert(title: String, message: String) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = title

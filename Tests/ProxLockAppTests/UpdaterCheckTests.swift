@@ -41,8 +41,9 @@ struct UpdaterCheckTests {
         )
     }
 
-    private func settle(_ updater: ProxLockUpdater) async throws -> ProxLockUpdateState {
-        try await Task.sleep(for: .milliseconds(100))
+    /// The state once the running check, if any, has finished.
+    private func settle(_ updater: ProxLockUpdater) async -> ProxLockUpdateState {
+        await updater.activeTask?.value
         return updater.state
     }
 
@@ -66,56 +67,56 @@ struct UpdaterCheckTests {
     }
 
     @Test("Checking by hand says up to date when there is no release, and explains a failed check")
-    func manualCheck() async throws {
+    func manualCheck() async {
         let server = Server(.success(nil))
         let updater = makeUpdater(server)
         updater.handleUserAction()
         #expect(updater.state == .checking)
-        #expect(try await settle(updater) == .upToDate)
+        #expect(await settle(updater) == .upToDate)
 
         server.answer = .failure(URLError(.notConnectedToInternet))
         updater.handleUserAction()
-        guard case .failed = try await settle(updater) else {
+        guard case .failed = await settle(updater) else {
             Issue.record("Being offline must not look like being up to date")
             return
         }
     }
 
     @Test("A background check finds an update, keeps it while offline, and drops it once withdrawn")
-    func backgroundChecks() async throws {
+    func backgroundChecks() async {
         let server = Server(.success(Self.release))
         let updater = makeUpdater(server)
         let start = Date()
 
         updater.tick(at: start)
-        #expect(try await settle(updater) == .idle)
+        #expect(await settle(updater) == .idle)
         updater.tick(at: start.addingTimeInterval(10))
-        #expect(try await settle(updater) == .available(Self.release))
+        #expect(await settle(updater) == .available(Self.release))
 
         server.answer = .failure(URLError(.notConnectedToInternet))
         updater.tick(at: start.addingTimeInterval(7 * 3600))
-        #expect(try await settle(updater) == .available(Self.release))
+        #expect(await settle(updater) == .available(Self.release))
 
         server.answer = .success(nil)
         updater.tick(at: start.addingTimeInterval(14 * 3600))
-        #expect(try await settle(updater) == .upToDate)
+        #expect(await settle(updater) == .upToDate)
     }
 
     @Test("Installs by itself only when switched on and a restart is fine")
-    func automaticInstall() async throws {
-        func stateAfterUpdateIsFound(switchedOn: Bool, canRestart: Bool) async throws -> ProxLockUpdateState {
+    func automaticInstall() async {
+        func stateAfterUpdateIsFound(switchedOn: Bool, canRestart: Bool) async -> ProxLockUpdateState {
             let updater = makeUpdater(Server(.success(Self.release)), canRestart: canRestart)
             updater.installsAutomatically = switchedOn
             updater.tick(at: Date().addingTimeInterval(10))
-            #expect(try await settle(updater) == .available(Self.release))
+            #expect(await settle(updater) == .available(Self.release))
             updater.tick(at: Date().addingTimeInterval(20))
             return updater.state
         }
-        #expect(try await stateAfterUpdateIsFound(switchedOn: false, canRestart: true) == .available(Self.release))
-        #expect(try await stateAfterUpdateIsFound(switchedOn: true, canRestart: false) == .available(Self.release))
+        #expect(await stateAfterUpdateIsFound(switchedOn: false, canRestart: true) == .available(Self.release))
+        #expect(await stateAfterUpdateIsFound(switchedOn: true, canRestart: false) == .available(Self.release))
 
         // The test process is not an app in /Applications, so a started install stops at that check.
-        guard case .failed(let reason) = try await stateAfterUpdateIsFound(switchedOn: true, canRestart: true) else {
+        guard case .failed(let reason) = await stateAfterUpdateIsFound(switchedOn: true, canRestart: true) else {
             Issue.record("The install did not start")
             return
         }

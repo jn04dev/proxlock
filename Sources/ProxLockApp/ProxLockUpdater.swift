@@ -229,7 +229,7 @@ final class ProxLockUpdater {
     private let canRestart: () -> Bool
     private let onPrepareTerminate: () -> Void
     private var schedule = ProxLockUpdateSchedule(startingAt: Date())
-    private var activeTask: Task<Void, Never>?
+    private(set) var activeTask: Task<Void, Never>?
     private var taskGeneration: UInt64 = 0
     private var isLaunchingSwapper = false
 

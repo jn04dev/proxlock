@@ -15,6 +15,8 @@ final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
     var isAutoUpdateEnabled = false
     var updateState: ProxLockUpdateState = .idle
     var pairingState: TargetPairingState = .paired
+    var learnedSignal = LearnedSignal()
+    var dismissedSuggestion: RangeSuggestion?
 
     /// What the popover asked for, in order.
     var log: [String] = []
@@ -45,6 +47,15 @@ final class MockPopoverCoordinator: ProxLockPopoverCoordinating {
         snapshot = snapshot.with(config: config)
     }
     func setThresholdDragActive(_ active: Bool) { log.append(active ? "begin" : "end") }
+    func dismissSuggestion(_ suggestion: RangeSuggestion) {
+        log.append("dismiss")
+        dismissedSuggestion = suggestion
+    }
+    func resetLearnedSignal() {
+        log.append("reset learned")
+        learnedSignal = LearnedSignal()
+        dismissedSuggestion = nil
+    }
     func setPauseMode(until: Date?, active: Bool) { pauses.append((until, active)) }
     func setLaunchAtLogin(_ enabled: Bool) throws {
         if let launchAtLoginError { throw launchAtLoginError }
@@ -159,12 +170,14 @@ struct PopoverHarness {
     init(
         _ snapshot: ProxLockSnapshot = .sample(),
         appearance: NSAppearance.Name = .aqua,
+        now: Date? = nil,
         configure: (MockPopoverCoordinator) -> Void = { _ in }
     ) {
         _ = NSApplication.shared
         coordinator = MockPopoverCoordinator(snapshot: snapshot)
         configure(coordinator)
         vc = PopoverViewController(coordinator: coordinator)
+        if let now { vc.now = { now } }
         window = ActiveWindow(
             contentRect: NSRect(x: 0, y: 0, width: PopoverViewController.popoverWidth, height: 200),
             styleMask: [.borderless], backing: .buffered, defer: false

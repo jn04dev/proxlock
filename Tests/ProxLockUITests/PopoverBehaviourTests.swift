@@ -519,7 +519,7 @@ struct PopoverSettingsTests {
         let popover = PopoverHarness()
         popover.vc.setSettingsExpanded(true)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        #expect(popover.vc.versionLabel.stringValue == version ?? "0.2.0")
+        #expect(popover.vc.versionLabel.stringValue == version ?? "0.2.1")
         popover.vc.updateButton.performClick(nil)
         #expect(popover.coordinator.log == ["update"])
     }

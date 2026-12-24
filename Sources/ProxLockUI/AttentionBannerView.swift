@@ -3,28 +3,6 @@ import AppKit
 /// The message area for whatever needs fixing. It shows one item at a time, most important first, and
 /// a small pager when there are more.
 final class AttentionBannerView: NSView {
-    private final class ActionButton: DrawnButton {
-        var fillColor: NSColor = .black
-        var textColor: NSColor = .white
-
-        private var text: NSAttributedString {
-            Self.attributed(title, font: .systemFont(ofSize: 12, weight: .semibold), color: textColor, alignment: .center)
-        }
-
-        override var intrinsicContentSize: NSSize {
-            NSSize(width: ceil(text.size().width) + 24, height: 28)
-        }
-
-        override var focusShape: NSBezierPath { NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8) }
-
-        override func draw(_ dirtyRect: NSRect) {
-            fillColor.withAlphaComponent(isHighlighted ? 0.75 : (isHovered ? 0.9 : 1)).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-            let height = text.size().height
-            text.draw(in: NSRect(x: 0, y: bounds.midY - height / 2, width: bounds.width, height: ceil(height)))
-        }
-    }
-
     private static let horizontalInset: CGFloat = 12
     private static let verticalInset: CGFloat = 10
     private static let pagerHeight: CGFloat = 20
@@ -33,7 +11,7 @@ final class AttentionBannerView: NSView {
     var onHeightChanged: (() -> Void)?
 
     let messageLabel = NSTextField(wrappingLabelWithString: "")
-    let actionButton: NSButton = ActionButton()
+    let actionButton = FilledButton()
     let pagerButton = QuietTextButton(title: "", textSize: 11)
 
     private let width: CGFloat
@@ -86,21 +64,20 @@ final class AttentionBannerView: NSView {
     }
 
     private func renderCurrentItem() {
-        guard let item = currentItem, let button = actionButton as? ActionButton else {
+        guard let item = currentItem else {
             heightConstraint.constant = 0
             return
         }
+        let button = actionButton
         messageLabel.stringValue = item.message
         messageLabel.textColor = Self.textColor(item.tone)
         messageLabel.toolTip = item.help ?? item.message
         toolTip = messageLabel.toolTip
 
         button.isHidden = item.buttonTitle == nil
-        button.title = item.buttonTitle ?? ""
-        button.setAccessibilityLabel(item.buttonTitle)
+        button.update(title: item.buttonTitle ?? "")
         button.fillColor = Self.buttonFillColor(item.tone)
         button.textColor = Self.buttonTextColor(item.tone)
-        button.invalidateIntrinsicContentSize()
 
         pagerButton.isHidden = items.count < 2
         pagerButton.update(title: "\(index + 1) of \(items.count) \u{203A}")

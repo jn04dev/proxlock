@@ -61,7 +61,7 @@ public struct ProxLockUpdateSchedule: Sendable {
             return false
         }
         let sampleAge = now.timeIntervalSince(sampledAt)
-        let lockThreshold = Double(snapshot.config.lockThreshold)
+        let lockThreshold = Double(snapshot.config.activeThresholds(at: now).lock)
         return sampleAge >= 0 && sampleAge < maxSampleAgeForRestart
             && Double(rawRssi) >= lockThreshold && smoothedRssi >= lockThreshold
     }

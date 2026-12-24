@@ -26,10 +26,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         popoverVC.onPreferredContentSizeChanged = { [weak self] size in
             self?.popover.contentSize = size
         }
-        popoverVC.onSettingsExpandedChanged = { [weak self] expanded in
-            guard let self, self.popover.isShown else { return }
-            self.coordinator.setPickerVisible(expanded)
-        }
 
         if let button = statusItem.button {
             button.target = self
@@ -40,9 +36,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         coordinator.onSnapshotUpdated = { [weak self] snapshot in
             self?.handleSnapshotUpdate(snapshot)
         }
-        coordinator.onDiscoveredDevicesUpdated = { [weak self] devices in
+        coordinator.onDiscoveredDevicesUpdated = { [weak self] _ in
             guard let self, self.popover.isShown else { return }
-            self.popoverVC.renderDiscoveredDevices(devices, snapshot: self.coordinator.snapshot)
+            self.popoverVC.render(snapshot: self.coordinator.snapshot)
         }
         coordinator.onUpdateStateChanged = { [weak self] _ in
             guard let self, self.popover.isShown else { return }
@@ -51,7 +47,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         coordinator.onPairingStateChanged = { [weak self] _ in
             guard let self, self.popover.isShown else { return }
             self.popoverVC.render(snapshot: self.coordinator.snapshot)
-            self.popoverVC.renderDiscoveredDevices(self.coordinator.discoveredDevices, snapshot: self.coordinator.snapshot)
         }
 
         handleSnapshotUpdate(coordinator.snapshot)
@@ -63,19 +58,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             return
         }
         guard let button = statusItem.button else { return }
-        _ = popoverVC.view // loading it decides whether Settings starts expanded
         coordinator.setPopoverOpen(true)
-        coordinator.setPickerVisible(popoverVC.isSettingsExpanded)
-        popoverVC.render(snapshot: coordinator.snapshot)
-        popoverVC.renderDiscoveredDevices(coordinator.discoveredDevices, snapshot: coordinator.snapshot)
+        popoverVC.popoverWillOpen()
         popover.contentSize = popoverVC.updatePreferredContentSize()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
 
     func popoverDidClose(_ notification: Notification) {
-        popoverVC.finishThresholdDrag()
-        coordinator.setPickerVisible(false)
+        popoverVC.popoverDidClose()
         coordinator.setPopoverOpen(false)
     }
 

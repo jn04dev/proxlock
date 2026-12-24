@@ -20,7 +20,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     private var workspaceObservers: [NSObjectProtocol] = []
 
     private(set) var discoveredDevices: [DiscoveredBleDevice] = []
-    private(set) var lastStatusWarning: String?
+    private(set) var lastStatusWarning: ProxLockWarning?
     private(set) var hasSavedPassword: Bool = false
     private(set) var pairingState: TargetPairingState = .unconfigured
     private var targetSelectionGeneration: UInt64 = 0
@@ -316,6 +316,12 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         }
     }
 
+    func openLockScreenSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func handleUpdateAction() {
         updater.handleUserAction()
     }
@@ -350,7 +356,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
                     case .locked, .screensaverDismissed:
                         break
                     case let .failed(reason):
-                        self.lastStatusWarning = reason
+                        self.lastStatusWarning = ProxLockWarning(reason, remedy: .openLockScreenSettings)
                         self.dispatch(.lockFailed(at: Date()))
                     }
                 }
@@ -472,22 +478,35 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         return config.isSelectedDeviceBonded ? .paired : .unpaired
     }
 
-    private static func describeUnlockError(_ error: ScreenUnlockError) -> String {
+    private static func describeUnlockError(_ error: ScreenUnlockError) -> ProxLockWarning {
         switch error {
         case .alreadyInFlight:
-            return "Unlock already in progress."
+            return ProxLockWarning("Unlock already in progress.")
         case .accessibilityNotGranted:
-            return "Grant Accessibility permission in System Settings to enable auto-unlock."
+            return ProxLockWarning(
+                "ProxLock could not unlock your Mac, because Accessibility isn\u{2019}t allowed.",
+                remedy: .allowAccessibility
+            )
         case .screenNotLocked:
-            return "Screen unlocked before password entry."
+            return ProxLockWarning("Screen unlocked before password entry.")
         case .cancelled:
-            return "Unlock aborted."
+            return ProxLockWarning("Unlock aborted.")
         case let .keychainFailure(kcError):
-            return kcError.userFacingMessage
+            return ProxLockWarning(kcError.userFacingMessage, remedy: remedy(for: kcError))
         case .invalidPasswordEncoding:
-            return "Saved password could not be decoded."
+            return ProxLockWarning("Saved password could not be decoded.", remedy: .updatePassword)
         case .eventSourceCreationFailed:
-            return "Could not create keyboard event source."
+            return ProxLockWarning("Could not create keyboard event source.")
+        }
+    }
+
+    /// Saving the password again helps unless the Keychain itself has to be unlocked or cleaned up first.
+    private static func remedy(for error: KeychainPasswordError) -> ProxLockWarning.Remedy? {
+        switch error {
+        case .interactionNotAllowed, .unexpectedItemOwner, .ambiguousItems:
+            return nil
+        case .emptyPassword, .passwordTooLong, .itemNotFound, .accessControlCreationFailed, .unexpectedPayload, .osStatus:
+            return .updatePassword
         }
     }
 }

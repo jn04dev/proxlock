@@ -142,4 +142,26 @@ struct ProxLockConfigTests {
         mutable.setBondedDeviceID(idB)
         #expect(mutable.isSelectedDeviceBonded)
     }
+
+    @Test("Moving both limits together keeps their distance and stops at the first end of a range")
+    func shiftThresholdsKeepsDistance() {
+        for (lock, unlock) in [(-75, -65), (-95, -40), (-60, -55), (-95, -90), (-50, -40), (-80, -42)] {
+            for delta in [-100, -7, -1, 0, 1, 7, 100] {
+                var config = ProxLockConfig(lockThreshold: lock, unlockThreshold: unlock)
+                config.shiftThresholds(by: delta)
+                #expect(config.unlockThreshold - config.lockThreshold == unlock - lock)
+                #expect(ProxLockConfig.lockThresholdRange.contains(config.lockThreshold))
+                #expect(ProxLockConfig.unlockThresholdRange.contains(config.unlockThreshold))
+                let moved = config.lockThreshold - lock
+                let isAtEnd = delta < 0
+                    ? config.lockThreshold == -95 || config.unlockThreshold == -90
+                    : config.lockThreshold == -50 || config.unlockThreshold == -40
+                #expect(moved == delta || (isAtEnd && moved * delta >= 0 && abs(moved) < abs(delta)))
+            }
+        }
+        var config = ProxLockConfig(lockThreshold: -75, unlockThreshold: -65)
+        config.shiftThresholds(by: 3)
+        #expect(config.lockThreshold == -72)
+        #expect(config.unlockThreshold == -62)
+    }
 }

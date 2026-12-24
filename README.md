@@ -11,7 +11,14 @@ A lightweight, native Apple Silicon macOS menu-bar utility written in Swift and 
   - Owned password buffers are zeroed via `memset_s`.
   - Fail-closed screen-lock verification (`CGSSessionScreenIsLocked` and `kCGSSessionOnConsoleKey`) before Keychain read, display wake, each typed character, and Return.
   - Consecutive failed-unlock lockout and cooldown protections.
-- **Built-in release verification:** Pinned HTTPS GitHub release manifest and SHA-256 verification for app updates, checked every 6 hours. Turn on **Update Automatically** in Settings to install them without a click while your iPhone is nearby.
+- **Built-in release verification:** Pinned HTTPS GitHub release manifest and SHA-256 verification for app updates, checked every 6 hours. Turn on **Update automatically** in Settings to install them without a click while your iPhone is nearby.
+
+## The popover
+
+- **One bar for both limits.** Red is out of range, yellow is close to it and green is in range. The needle is your iPhone's live signal. Drag the lock or unlock handle, or the gap between them to move both.
+- **The headline says what is happening**, in the same colours: in range, near the edge, locking in 3 seconds, locked or paused.
+- **A message with one button** appears only when something needs fixing.
+- **Everything else is in Settings**, behind the button at the top right.
 
 ## Requirements
 
@@ -32,6 +39,9 @@ A lightweight, native Apple Silicon macOS menu-bar utility written in Swift and 
 # Run the test suite
 swift test
 
+# Save images of the popover in Light and Dark Mode
+PROXLOCK_SNAPSHOT_DIR=/tmp/proxlock swift test --filter PopoverLayoutTests
+
 # Build an arm64 release binary
 swift build -c release --arch arm64
 
@@ -43,7 +53,7 @@ Set `DMG_OUT=/path/to/ProxLock.dmg` to override the output DMG location.
 
 ## Pairing Your iPhone
 
-For a stable Bluetooth identifier across reconnects, pair your iPhone once in **macOS System Settings -> Bluetooth** (with **Settings -> Bluetooth** open on your iPhone), then select the paired device in ProxLock's menu-bar Settings.
+For a stable Bluetooth identifier across reconnects, pair your iPhone once in **macOS System Settings -> Bluetooth** (with **Settings -> Bluetooth** open on your iPhone), then open ProxLock's Settings from the menu bar and choose it under **Phone**.
 
 ## Security
 

@@ -160,6 +160,22 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
         unlockThreshold = safeUnlock
     }
 
+    /// Moves both limits together. Stops where the first of them reaches the end of its range, so
+    /// their distance never changes.
+    public mutating func shiftThresholds(by delta: Int) {
+        let lowest = max(
+            Self.lockThresholdRange.lowerBound - lockThreshold,
+            Self.unlockThresholdRange.lowerBound - unlockThreshold
+        )
+        let highest = min(
+            Self.lockThresholdRange.upperBound - lockThreshold,
+            Self.unlockThresholdRange.upperBound - unlockThreshold
+        )
+        let shift = Self.clamp(delta, to: lowest ... highest)
+        lockThreshold += shift
+        unlockThreshold += shift
+    }
+
     public mutating func setLockDelaySeconds(_ value: TimeInterval) {
         lockDelaySeconds = Self.clamp(value, to: Self.lockDelayRange)
     }

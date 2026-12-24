@@ -25,6 +25,7 @@ A lightweight, native Apple Silicon macOS menu-bar utility written in Swift and 
 - `Sources/ProxLockUI`: Native AppKit popover interface and controls.
 - `Sources/ProxLockApp`: Menu-bar shell (`LSUIElement = true`) wiring CoreBluetooth, Keychain, Accessibility `CGEvent` unlock, screen lock/sleep controls, and updater.
 - `Tests/ProxLockCoreTests` & `Tests/ProxLockUITests`: Swift Testing unit and UI layout test suites.
+- `docs/design`: Proposed popover redesign, not built yet.
 
 ## Building & Testing
 

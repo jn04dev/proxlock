@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>ProxLock popover redesign (proposal)</title>
+<!-- A mock-up, not app code. Open it in a browser: no server, build step or network needed. See README.md. -->
+<style>
+body { margin: 0; padding: 32px; background: #f4f5f7; color: #1d1d1f; font: 14px/1.4 -apple-system, BlinkMacSystemFont, Inter, sans-serif; }
+main { display: flex; flex-wrap: wrap; gap: 32px; }
+figure { margin: 0; width: 400px; }
+figcaption { margin-bottom: 8px; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+<figure><figcaption>Main: drag the handles, move the phone</figcaption><div id="main" data-view="simple"></div></figure>
+<figure><figcaption>Settings open</figcaption><div id="settings" data-view="settings"></div></figure>
+<figure><figcaption>Different limits by time</figcaption><div id="schedule" data-view="schedule"></div></figure>
+<figure><figcaption>Suggested limits, dark mode</figcaption><div id="suggested-limits" data-view="suggest" data-dark></div></figure>
+<figure><figcaption>When something needs fixing</figcaption><div id="needs-attention" data-view="attention"></div></figure>
+</main>
+
+<!-- The popover. {{name}} is filled in from renderVals() below; sc-if and sc-for show or repeat their content. -->
+<template id="popover">
+<div style="color-scheme: {{scheme}}; width: 400px; height: 700px; box-sizing: border-box; padding: 40px; display: flex; flex-direction: column; gap: 28px; background: light-dark(#dfe3e8, #15171a); color: light-dark(#1d1d1f, #f2f2f4); font-family: -apple-system, BlinkMacSystemFont, Inter, sans-serif; font-size: 13px; line-height: 1.35">
+
+<section aria-label="ProxLock popover" style="width: 320px; box-sizing: border-box; padding: 18px; border-radius: 14px; background: light-dark(#fbfbfc, #26282c); box-shadow: 0 0 0 0.5px light-dark(rgba(0,0,0,0.14), rgba(255,255,255,0.16)), 0 14px 36px rgba(0,0,0,0.2); display: flex; flex-direction: column; gap: 16px">
+
+<header style="display: flex; align-items: flex-start; gap: 4px">
+<div style="flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px">
+<h1 style="margin: 0; font-size: 16px; line-height: 1.3; font-weight: 600" aria-live="polite">{{status}}</h1>
+<div style="font-size: 12px; color: light-dark(#5f6267, #a9acb2)">{{detail}}</div>
+</div>
+<button type="button" aria-label="{{pauseLabel}}" title="{{pauseLabel}}" onClick="{{togglePause}}" style="width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; background: {{pauseBg}}; color: inherit; display: grid; place-items: center; cursor: pointer">
+<sc-if value="{{running}}"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4.5 2.5v9M9.5 2.5v9"></path></svg></sc-if>
+<sc-if value="{{paused}}"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><path d="M4 2.2v9.6L11.6 7z"></path></svg></sc-if>
+</button>
+<button type="button" aria-label="Settings" title="Settings" aria-expanded="{{open}}" onClick="{{toggleOpen}}" style="width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; background: {{openBg}}; color: inherit; display: grid; place-items: center; cursor: pointer">
+<svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M1.5 4.5h6M11.5 4.5h2M1.5 10.5h2M7.5 10.5h6"></path><circle cx="9.5" cy="4.5" r="1.9"></circle><circle cx="5.5" cy="10.5" r="1.9"></circle></svg>
+</button>
+</header>
+
+<sc-if value="{{paused}}">
+<div style="display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: light-dark(#ececef, #1b1d20)">
+<sc-for list="{{pauses}}" as="p">
+<button type="button" aria-pressed="{{p.on}}" onClick="{{p.pick}}" style="flex: 1 1 0; height: 26px; padding: 0 8px; border: 0; border-radius: 6px; background: {{p.bg}}; box-shadow: {{p.shadow}}; color: inherit; font: inherit; font-size: 12px; font-weight: {{p.weight}}; cursor: pointer; white-space: nowrap">{{p.label}}</button>
+</sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{attention}}">
+<div style="display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; border-radius: 10px; background: light-dark(#fdeccb, #46371a); color: light-dark(#4a3200, #ffe3ae)">
+<div style="flex: 1 1 auto; font-size: 12px">ProxLock can lock, but not unlock, until you allow Accessibility.</div>
+<button type="button" onClick="{{fix}}" style="flex: none; height: 28px; padding: 0 12px; border: 0; border-radius: 7px; background: light-dark(#4a3200, #ffe3ae); color: light-dark(#ffffff, #2b2005); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer">Allow</button>
+</div>
+</sc-if>
+
+<sc-if value="{{scheduled}}">
+<div style="display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: light-dark(#ececef, #1b1d20)">
+<sc-for list="{{tabs}}" as="tab">
+<button type="button" aria-pressed="{{tab.on}}" onClick="{{tab.pick}}" style="flex: 1 1 0; height: 26px; padding: 0 8px; border: 0; border-radius: 6px; background: {{tab.bg}}; box-shadow: {{tab.shadow}}; color: inherit; font: inherit; font-size: 12px; font-weight: {{tab.weight}}; cursor: pointer; white-space: nowrap">{{tab.label}}</button>
+</sc-for>
+</div>
+<sc-if value="{{timed}}">
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+<div style="display: flex; gap: 2px">
+<sc-for list="{{days}}" as="day">
+<button type="button" aria-label="{{day.name}}" aria-pressed="{{day.on}}" onClick="{{day.toggle}}" style="width: 20px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: {{day.bg}}; color: {{day.ink}}; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer">{{day.letter}}</button>
+</sc-for>
+</div>
+<div style="display: flex; align-items: center; gap: 4px; font-size: 12px; font-variant-numeric: tabular-nums">
+<button type="button" aria-label="Starts at 9:00" style="height: 24px; padding: 0 6px; border: 0; border-radius: 6px; background: light-dark(#ececef, #1b1d20); color: inherit; font: inherit">9:00</button>
+<span>to</span>
+<button type="button" aria-label="Ends at 17:30" style="height: 24px; padding: 0 6px; border: 0; border-radius: 6px; background: light-dark(#ececef, #1b1d20); color: inherit; font: inherit">17:30</button>
+</div>
+</div>
+</sc-if>
+</div>
+</sc-if>
+
+<div style="display: flex; flex-direction: column; gap: 8px; opacity: {{trackOpacity}}">
+<div ref="{{trackRef}}" style="position: relative; height: {{trackHeight}}; touch-action: none">
+<sc-if value="{{suggesting}}">
+<svg viewBox="0 0 284 40" width="284" height="40" preserveAspectRatio="none" role="img" aria-label="How often each signal strength was seen while you were at your Mac" style="position: absolute; left: 0; bottom: 13px; display: block"><path d="{{hist}}" fill="light-dark(#c9d9ee, #3a4a60)"></path></svg>
+</sc-if>
+<div aria-hidden="true" style="position: absolute; left: 0; right: 0; bottom: 9px; height: 6px; border-radius: 3px; background: light-dark(#d3d5da, #4a4d53)"></div>
+<div aria-hidden="true" style="position: absolute; left: {{unlockPct}}; right: 0; bottom: 9px; height: 6px; border-radius: 0 3px 3px 0; background: light-dark(#0a66e0, #4a9bff)"></div>
+<button type="button" aria-label="Move both limits together" title="Drag to move both" onPointerDown="{{gap.down}}" onPointerMove="{{gap.move}}" onPointerUp="{{gap.up}}" onKeyDown="{{gap.key}}" style="position: absolute; left: {{lockPct}}; width: {{gapPct}}; bottom: 0; height: 24px; padding: 0; border: 0; background: none; cursor: grab; touch-action: none; display: flex; align-items: center"><span style="display: block; width: 100%; height: 6px; background: light-dark(#a5c6f2, #2f5f9e)"></span></button>
+<div aria-hidden="true" style="position: absolute; left: {{signalPct}}; bottom: 0; width: 2px; height: {{needleHeight}}; margin-left: -1px; border-radius: 1px; background: light-dark(#1d1d1f, #ffffff)"></div>
+<div style="position: absolute; left: {{signalLabelPct}}; top: 0; transform: translateX(-50%); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; background: light-dark(#fbfbfc, #26282c); padding: 0 3px; border-radius: 4px">{{signalText}}</div>
+<sc-if value="{{suggesting}}">
+<div aria-hidden="true" style="position: absolute; left: {{sLockPct}}; bottom: -5px; width: 2px; height: 34px; margin-left: -1px; background: light-dark(#b05a00, #ffb35c)"></div>
+<div aria-hidden="true" style="position: absolute; left: {{sUnlockPct}}; bottom: -5px; width: 2px; height: 34px; margin-left: -1px; background: light-dark(#b05a00, #ffb35c)"></div>
+</sc-if>
+<button type="button" role="slider" aria-label="Lock below" aria-valuemin="-95" aria-valuemax="-50" aria-valuenow="{{lock}}" aria-valuetext="{{lockText}}" onPointerDown="{{lockDrag.down}}" onPointerMove="{{lockDrag.move}}" onPointerUp="{{lockDrag.up}}" onKeyDown="{{lockDrag.key}}" style="position: absolute; left: {{lockPct}}; bottom: 0; width: 24px; height: 24px; margin-left: -12px; padding: 0; border: 0; border-radius: 12px; background: light-dark(#ffffff, #e9eaec); color: #1d1d1f; box-shadow: 0 0 0 0.5px rgba(0,0,0,0.2), 0 1px 4px rgba(0,0,0,0.28); display: grid; place-items: center; cursor: ew-resize; touch-action: none"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="2" y="5.2" width="8" height="5.6" rx="1.4" fill="currentColor"></rect><path d="M3.8 5.4V3.8a2.2 2.2 0 0 1 4.4 0v1.6" stroke="currentColor" stroke-width="1.4"></path></svg></button>
+<button type="button" role="slider" aria-label="Unlock above" aria-valuemin="-90" aria-valuemax="-40" aria-valuenow="{{unlock}}" aria-valuetext="{{unlockText}}" onPointerDown="{{unlockDrag.down}}" onPointerMove="{{unlockDrag.move}}" onPointerUp="{{unlockDrag.up}}" onKeyDown="{{unlockDrag.key}}" style="position: absolute; left: {{unlockPct}}; bottom: 0; width: 24px; height: 24px; margin-left: -12px; padding: 0; border: 0; border-radius: 12px; background: light-dark(#ffffff, #e9eaec); color: light-dark(#0a5cc9, #0a5cc9); box-shadow: 0 0 0 0.5px rgba(0,0,0,0.2), 0 1px 4px rgba(0,0,0,0.28); display: grid; place-items: center; cursor: ew-resize; touch-action: none"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="1" y="5.2" width="8" height="5.6" rx="1.4" fill="currentColor"></rect><path d="M6.6 5.4V3.6a2.1 2.1 0 0 1 4.2 0v.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path></svg></button>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; font-variant-numeric: tabular-nums">
+<div><div style="font-size: 11.5px; color: light-dark(#5f6267, #a9acb2)">Lock below</div><div style="font-size: 14px; font-weight: 600">{{lockText}}</div></div>
+<div style="text-align: center"><div style="font-size: 11.5px; color: light-dark(#5f6267, #a9acb2)">Gap</div><div style="font-size: 14px; font-weight: 600">{{gapText}}</div></div>
+<div style="text-align: right"><div style="font-size: 11.5px; color: light-dark(#5f6267, #a9acb2)">Unlock above</div><div style="font-size: 14px; font-weight: 600">{{unlockText}}</div></div>
+</div>
+</div>
+
+<sc-if value="{{suggesting}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<div style="flex: 1 1 auto; font-size: 12px"><b style="font-weight: 600">{{suggestText}}</b><br><span style="color: light-dark(#5f6267, #a9acb2)">Based on your signal while at this Mac</span></div>
+<button type="button" onClick="{{applySuggestion}}" style="flex: none; height: 28px; padding: 0 14px; border: 0; border-radius: 7px; background: light-dark(#0a5cc9, #4a9bff); color: light-dark(#ffffff, #0b1726); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer">Use</button>
+</div>
+</sc-if>
+<sc-if value="{{applied}}">
+<div style="display: flex; align-items: center; gap: 10px; font-size: 12px">
+<div style="flex: 1 1 auto; color: light-dark(#5f6267, #a9acb2)">Using the suggested limits</div>
+<button type="button" onClick="{{undoSuggestion}}" style="flex: none; height: 28px; padding: 0 12px; border: 0; border-radius: 7px; background: light-dark(#ececef, #3a3d42); color: inherit; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer">Undo</button>
+</div>
+</sc-if>
+
+<sc-if value="{{open}}">
+<div style="border-top: 1px solid light-dark(#e4e5e8, #3a3d42); padding-top: 8px; display: flex; flex-direction: column">
+<div style="min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px"><span>Phone</span><button type="button" style="height: 24px; padding: 0; border: 0; background: none; color: light-dark(#5f6267, #b4b7bd); font: inherit; cursor: pointer">iPhone 16 Pro <span aria-hidden="true">›</span></button></div>
+<div style="min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px"><span>Wait before locking</span><button type="button" onClick="{{nextDelay}}" style="height: 24px; padding: 0; border: 0; background: none; color: light-dark(#5f6267, #b4b7bd); font: inherit; cursor: pointer">{{delayText}} <span aria-hidden="true">›</span></button></div>
+<div style="min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px"><span>When I leave</span><button type="button" onClick="{{nextAction}}" style="height: 24px; padding: 0; border: 0; background: none; color: light-dark(#5f6267, #b4b7bd); font: inherit; cursor: pointer">{{actionText}} <span aria-hidden="true">›</span></button></div>
+<div style="min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px"><span>Login password</span><button type="button" style="height: 24px; padding: 0; border: 0; background: none; color: light-dark(#5f6267, #b4b7bd); font: inherit; cursor: pointer">Saved <span aria-hidden="true">›</span></button></div>
+<sc-for list="{{switches}}" as="sw">
+<div style="min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px"><span>{{sw.label}}</span><button type="button" role="switch" aria-checked="{{sw.on}}" aria-label="{{sw.label}}" onClick="{{sw.toggle}}" style="flex: none; width: 32px; height: 19px; padding: 0; border: 0; border-radius: 10px; background: {{sw.bg}}; position: relative; cursor: pointer"><span style="position: absolute; top: 2px; left: {{sw.x}}; width: 15px; height: 15px; border-radius: 8px; background: #ffffff; box-shadow: 0 1px 2px rgba(0,0,0,0.3)"></span></button></div>
+</sc-for>
+<div style="margin-top: 8px; padding-top: 10px; border-top: 1px solid light-dark(#e4e5e8, #3a3d42); display: flex; align-items: center; gap: 14px; font-size: 12px; color: light-dark(#5f6267, #a9acb2)">
+<span style="flex: 1 1 auto">0.1.6</span>
+<button type="button" style="height: 24px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer">Check for updates</button>
+<button type="button" style="height: 24px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer">Quit</button>
+</div>
+</div>
+</sc-if>
+</section>
+
+<sc-if value="{{demo}}">
+<div style="margin-top: auto; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: light-dark(#474b51, #b4b7bd)">
+<label for="{{phoneId}}" style="font-weight: 600">Try it: walk away with the phone</label>
+<input id="{{phoneId}}" type="range" min="-100" max="-35" step="1" value="{{signal}}" onInput="{{movePhone}}" onChange="{{movePhone}}" style="width: 100%; height: 28px; margin: 0; accent-color: light-dark(#1d1d1f, #f2f2f4)">
+<div style="display: flex; justify-content: space-between"><span>Far away</span><span>At the desk</span></div>
+</div>
+</sc-if>
+</div>
+</template>
+
+<script>
+// ---- Small template renderer ----
+const SLOT = /\{\{\s*([\w.]+)\s*\}\}/g;
+const lookup = (path, scope) => path.split('.').reduce((value, key) => value?.[key], scope);
+const fill = (text, scope) => {
+  const whole = text.match(/^\{\{\s*([\w.]+)\s*\}\}$/);
+  return whole ? lookup(whole[1], scope) : text.replace(SLOT, (_, path) => lookup(path, scope));
+};
+
+/** Turns a template node into a plain description of what to show. Hidden parts become `null`. */
+function describe(node, scope) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data.trim() ? [{ text: String(fill(node.data, scope)) }] : [];
+  if (node.nodeType !== Node.ELEMENT_NODE) return [];
+  const children = (s) => [...node.childNodes].flatMap((child) => describe(child, s));
+  if (node.localName === 'sc-if') {
+    return fill(node.getAttribute('value'), scope) ? children(scope) : [...node.children].map(() => null);
+  }
+  if (node.localName === 'sc-for') {
+    return fill(node.getAttribute('list'), scope).flatMap((item) => children({ ...scope, [node.getAttribute('as')]: item }));
+  }
+  const view = { name: node.localName, namespace: node.namespaceURI, attributes: {}, handlers: {}, children: children(scope) };
+  for (const { name, value } of node.attributes) {
+    const filled = fill(value, scope);
+    if (name === 'ref') view.ref = filled;
+    else if (name.startsWith('on')) view.handlers[name.slice(2)] = filled;
+    else view.attributes[name] = String(filled);
+  }
+  return [view];
+}
+
+/** Updates existing elements in place, so a drag keeps its handle and the keyboard keeps its focus. */
+function update(parent, views) {
+  views.forEach((view, index) => {
+    let node = parent.childNodes[index];
+    const kind = view === null ? '#comment' : 'text' in view ? '#text' : view.name;
+    if (!node || node.nodeName.toLowerCase() !== kind.toLowerCase()) {
+      const created = view === null ? document.createComment('') : 'text' in view ? document.createTextNode('')
+        : document.createElementNS(view.namespace, view.name);
+      node ? parent.replaceChild(created, node) : parent.append(created);
+      node = created;
+    }
+    if (view === null) return;
+    if ('text' in view) { if (node.data !== view.text) node.data = view.text; return; }
+    for (const [name, value] of Object.entries(view.attributes)) {
+      if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+      if (name === 'value' && node.value !== value) node.value = value;
+    }
+    for (const { name } of [...node.attributes]) if (!(name in view.attributes)) node.removeAttribute(name);
+    node.handlers ??= {};
+    for (const type of Object.keys(view.handlers)) {
+      if (!(type in node.handlers)) node.addEventListener(type, (event) => node.handlers[type]?.(event));
+    }
+    node.handlers = { ...Object.fromEntries(Object.keys(node.handlers).map((type) => [type, null])), ...view.handlers };
+    view.ref?.(node);
+    update(node, view.children);
+  });
+  while (parent.childNodes.length > views.length) parent.lastChild.remove();
+}
+
+class Component {
+  constructor(props) { this.props = props; }
+  mount(host) { this.host = host; this.render(); }
+  render() {
+    const scope = this.renderVals();
+    update(this.host, [...document.getElementById('popover').content.childNodes].flatMap((node) => describe(node, scope)));
+  }
+  setState(change, done) {
+    const next = typeof change === 'function' ? change(this.state) : change;
+    if (next) { this.state = { ...this.state, ...next }; this.render(); this.componentDidUpdate(); }
+    done?.();
+  }
+}
+
+// ---- The popover's behaviour ----
+class Popover extends Component {
+  constructor(props) {
+    super(props);
+    const v = props.view ?? 'simple';
+    this.state = {
+      limits: { any: { lock: -75, unlock: -65 }, work: { lock: -84, unlock: -72 } },
+      tab: v === 'schedule' ? 'work' : 'any', signal: v === 'suggest' ? -48 : -58,
+      open: v === 'settings', paused: false, locked: false, awaySince: null, now: 0,
+      delay: 3, action: 0, hour: false, fixed: false, used: null,
+      sw: { active: true, manual: true, login: true, update: false, sched: v === 'schedule' }, days: [1, 1, 1, 1, 1, 0, 0]
+    };
+    this.track = null;
+    this.trackRef = (el) => { this.track = el; };
+  }
+  limits(s) { return s.limits[s.sw.sched ? s.tab : 'any']; }
+  setLimits(fn) {
+    this.setState((s) => {
+      const k = s.sw.sched ? s.tab : 'any';
+      return { limits: { ...s.limits, [k]: fn(s.limits[k]) } };
+    }, () => this.evaluate());
+  }
+  clamp(v, a, b) { return Math.min(Math.max(Math.round(v), a), b); }
+  withLock(l, v) {
+    const lock = this.clamp(v, -95, -50);
+    return { lock, unlock: Math.max(l.unlock, lock + 5) };
+  }
+  withUnlock(l, v) {
+    const unlock = this.clamp(v, -90, -40);
+    return { unlock, lock: Math.min(l.lock, unlock - 5) };
+  }
+  shifted(l, d) {
+    const x = this.clamp(d, Math.max(-95 - l.lock, -90 - l.unlock), Math.min(-50 - l.lock, -40 - l.unlock));
+    return { lock: l.lock + x, unlock: l.unlock + x };
+  }
+  at(e) {
+    const r = this.track.getBoundingClientRect();
+    return -100 + ((e.clientX - r.left) / r.width) * 65;
+  }
+  drag(apply, nudge) {
+    return {
+      down: (e) => { e.currentTarget.setPointerCapture(e.pointerId); this.grab = { x: this.at(e), l: this.limits(this.state) }; },
+      move: (e) => { if (this.grab) { const x = this.at(e), g = this.grab; this.setLimits((l) => apply(l, x, g)); } },
+      up: () => { this.grab = null; },
+      key: (e) => {
+        const d = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+        if (d) { e.preventDefault(); this.setLimits((l) => nudge(l, d)); }
+      }
+    };
+  }
+  evaluate() {
+    this.setState((s) => {
+      const l = this.limits(s);
+      if (s.paused) return { awaySince: null };
+      if (s.locked) return s.signal >= l.unlock ? { locked: false, awaySince: null } : null;
+      if (s.signal >= l.lock) return { awaySince: null };
+      return s.awaySince ? null : { awaySince: Date.now(), now: Date.now() };
+    }, () => {
+      if (this.state.awaySince && !this.timer) {
+        this.timer = setInterval(() => {
+          const s = this.state, t = Date.now();
+          if (s.awaySince && t - s.awaySince >= s.delay * 1000) this.setState({ locked: true, awaySince: null });
+          else this.setState({ now: t });
+        }, 200);
+      } else if (!this.state.awaySince) { clearInterval(this.timer); this.timer = null; }
+    });
+  }
+  componentDidUpdate() { if (!this.state.awaySince && this.timer) { clearInterval(this.timer); this.timer = null; } }
+  renderVals() {
+    const s = this.state, l = this.limits(s), view = this.props.view ?? 'simple';
+    const pct = (v) => (((v + 100) / 65) * 100).toFixed(2) + '%';
+    const db = (v) => '\u2212' + Math.abs(v) + ' dBm';
+    const suggest = { lock: -66, unlock: -60 };
+    const suggesting = view === 'suggest' && !s.used;
+    const attention = view === 'attention' && !s.fixed;
+    const left = s.awaySince ? Math.max(1, Math.ceil(s.delay - (s.now - s.awaySince) / 1000)) : 0;
+    const status = s.paused ? 'Paused' : s.locked ? 'Locked' : s.awaySince ? 'Locking in ' + left + ' s' : 'Nearby';
+    const detail = s.paused ? 'Your Mac stays as it is' : s.locked
+      ? (s.signal >= l.lock ? 'Come a little closer to unlock' : 'iPhone 16 Pro is away') : 'iPhone 16 Pro';
+    const bar = [];
+    for (let v = -100; v <= -35; v++) bar.push([v, Math.exp(-((v + 48) ** 2) / 30)]);
+    const hist = 'M0 40 ' + bar.map(([v, h]) => 'L' + (((v + 100) / 65) * 284).toFixed(1) + ' ' + (40 - h * 24).toFixed(1)).join(' ') + ' L284 40Z';
+    const seg = (on) => ({ on, weight: on ? 600 : 500, bg: on ? 'light-dark(#ffffff, #45484e)' : 'transparent', shadow: on ? '0 1px 2px rgba(0,0,0,0.18)' : 'none' });
+    const names = { active: 'Stay unlocked while I\u2019m typing', manual: 'Respect locking by hand', login: 'Open at login', update: 'Update automatically', sched: 'Different limits by time' };
+    const on = 'light-dark(#0a66e0, #4a9bff)', off = 'light-dark(#c7c9ce, #55585e)', soft = 'light-dark(#e6e7ea, #3a3d42)';
+    return {
+      phoneId: 'phone-' + view, scheme: this.props.dark ? 'dark' : 'light', demo: view !== 'settings', status, detail, attention, suggesting, applied: !!s.used,
+      paused: s.paused, running: !s.paused, pauseLabel: s.paused ? 'Resume' : 'Pause', pauseBg: s.paused ? soft : 'transparent',
+      open: s.open, openBg: s.open ? soft : 'transparent', toggleOpen: () => this.setState({ open: !s.open }),
+      togglePause: () => this.setState({ paused: !s.paused }, () => this.evaluate()),
+      fix: () => this.setState({ fixed: true }),
+      trackRef: this.trackRef, trackOpacity: s.paused ? 0.5 : 1, trackHeight: suggesting ? '66px' : '46px', needleHeight: suggesting ? '46px' : '27px',
+      lock: l.lock, unlock: l.unlock, lockPct: pct(l.lock), unlockPct: pct(l.unlock), gapPct: (((l.unlock - l.lock) / 65) * 100).toFixed(2) + '%',
+      lockText: db(l.lock), unlockText: db(l.unlock), gapText: (l.unlock - l.lock) + ' dB',
+      signal: s.signal, signalPct: pct(s.signal), signalLabelPct: pct(Math.min(Math.max(s.signal, -92), -43)), signalText: db(s.signal), hist,
+      movePhone: (e) => this.setState({ signal: Number(e.target.value) }, () => this.evaluate()),
+      lockDrag: this.drag((x, v, g) => this.withLock(g.l, v), (x, d) => this.withLock(x, x.lock + d)),
+      unlockDrag: this.drag((x, v, g) => this.withUnlock(g.l, v), (x, d) => this.withUnlock(x, x.unlock + d)),
+      gap: this.drag((x, v, g) => this.shifted(g.l, v - g.x), (x, d) => this.shifted(x, d)),
+      sLockPct: pct(suggest.lock), sUnlockPct: pct(suggest.unlock), suggestText: 'Try ' + db(suggest.lock) + ' and ' + db(suggest.unlock),
+      applySuggestion: () => { this.setState({ used: s.limits }); this.setLimits(() => suggest); },
+      undoSuggestion: () => this.setState({ limits: s.used, used: null }, () => this.evaluate()),
+      scheduled: s.sw.sched, timed: s.tab === 'work',
+      tabs: [['work', 'Work hours'], ['any', 'Other times']].map(([id, label]) => ({ label, ...seg(s.tab === id), pick: () => this.setState({ tab: id }, () => this.evaluate()) })),
+      days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((name, i) => ({ name, letter: name[0], on: !!s.days[i],
+        bg: s.days[i] ? 'light-dark(#0a5cc9, #4a9bff)' : 'transparent', ink: s.days[i] ? 'light-dark(#ffffff, #0b1726)' : 'light-dark(#5f6267, #a9acb2)',
+        toggle: () => this.setState({ days: s.days.map((d, j) => (j === i ? 1 - d : d)) }) })),
+      pauses: [[true, 'For 1 hour'], [false, 'Until I resume']].map(([h, label]) => ({ label, ...seg(s.hour === h), pick: () => this.setState({ hour: h }) })),
+      delayText: s.delay + ' seconds', nextDelay: () => this.setState({ delay: { 3: 5, 5: 10, 10: 1, 1: 3 }[s.delay] ?? 3 }),
+      actionText: ['Lock and sleep', 'Screen saver'][s.action], nextAction: () => this.setState({ action: 1 - s.action }),
+      switches: Object.keys(names).map((k) => ({ label: names[k], on: s.sw[k], bg: s.sw[k] ? on : off, x: s.sw[k] ? '15px' : '2px',
+        toggle: () => this.setState({ sw: { ...s.sw, [k]: !s.sw[k] } }) }))
+    };
+  }
+}
+
+for (const host of document.querySelectorAll('[data-view]')) {
+  new Popover({ view: host.dataset.view, dark: 'dark' in host.dataset }).mount(host);
+}
+</script>
+</body>
+</html>

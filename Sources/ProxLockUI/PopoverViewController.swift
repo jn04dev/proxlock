@@ -1085,7 +1085,7 @@ public final class PopoverViewController: NSViewController, NSMenuDelegate {
     }
 
     private func buildFooterRow() -> NSStackView {
-        let shortVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.5"
+        let shortVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.6"
         versionLabel.stringValue = "v\(shortVersion)"
         versionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         versionLabel.textColor = .tertiaryLabelColor

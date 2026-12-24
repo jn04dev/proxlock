@@ -40,6 +40,10 @@ public struct ProxLockEngine: Sendable {
     private var activeUnlockAttemptID: UUID?
     private var departureBelowThresholdSince: Date?
     private var backoffResumeGraceUntil: Date?
+    private let calendar: Calendar
+    private var lastActiveThresholds: (lock: Int, unlock: Int, isScheduledWindow: Bool)?
+    /// The strictest limits since the Mac was locked, once the clock has changed them.
+    private var heldLimits: (lock: Int, unlock: Int)?
 
     public var isAutoUnlockLockedOut: Bool {
         consecutiveUnconfirmedUnlockAttempts >= config.maxConsecutiveFailedUnlockAttempts
@@ -53,9 +57,11 @@ public struct ProxLockEngine: Sendable {
         config: ProxLockConfig = ProxLockConfig(),
         initialSessionState: ScreenSessionState = .unlocked,
         initialBluetoothState: BluetoothPowerState = .unknown,
-        now: Date = Date()
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
     ) {
         self.config = config
+        self.calendar = calendar
         self.rssiFilter = RssiFilter(alpha: config.emaAlpha)
         self.bluetoothState = initialBluetoothState
         self.scanMode = .stopped
@@ -167,6 +173,7 @@ public struct ProxLockEngine: Sendable {
 
     private mutating func handleConfigureDevice(id: UUID?, name: String?, at now: Date, effects: inout [ProxLockEffect]) {
         let deviceChanged = config.selectedDeviceID != id
+        if deviceChanged { heldLimits = nil }
         config.selectedDeviceID = id
         config.selectedDeviceName = name
         if id == nil || config.bondedDeviceID != id {
@@ -308,8 +315,7 @@ public struct ProxLockEngine: Sendable {
             return
         }
 
-        let lockThreshold = Double(config.lockThreshold)
-        let unlockThreshold = Double(config.unlockThreshold)
+        let (lockThreshold, unlockThreshold) = limits(at: now)
 
         switch state {
         case .unconfigured, .paused:
@@ -364,6 +370,7 @@ public struct ProxLockEngine: Sendable {
     ) {
         let previousSessionState = sessionState
         sessionState = newSessionState
+        _ = limits(at: now) // notices the clock changing the limits, even without a signal
 
         // Reconcile confirmed lock/unlock transitions; offConsole/unknown NEVER counts as an
         // unlock and NEVER clears consecutiveUnconfirmedUnlockAttempts. Returning from
@@ -446,7 +453,7 @@ public struct ProxLockEngine: Sendable {
                 if now >= until {
                     state = (lockedOrigin == .manual) ? .lockedManually : .lockedByProxLock
                     if let smoothed = rssiFilter.smoothedRssi,
-                       smoothed >= Double(config.unlockThreshold) {
+                       smoothed >= limits(at: now).unlock {
                         tryStartUnlock(at: now, effects: &effects)
                     }
                 }
@@ -552,7 +559,7 @@ public struct ProxLockEngine: Sendable {
         abortIfUnlocking(&effects)
         signalReferenceTime = now
 
-        if let smoothed = rssiFilter.smoothedRssi, smoothed >= Double(config.lockThreshold) {
+        if let smoothed = rssiFilter.smoothedRssi, smoothed >= limits(at: now).lock {
             state = .presentUnlocked
         } else {
             state = .scanning
@@ -601,7 +608,7 @@ public struct ProxLockEngine: Sendable {
         }
         if sessionState == .locked,
            let smoothed = rssiFilter.smoothedRssi,
-           smoothed >= Double(config.unlockThreshold) {
+           smoothed >= limits(at: now).unlock {
             tryStartUnlock(at: now, effects: &effects)
         }
     }
@@ -701,6 +708,25 @@ public struct ProxLockEngine: Sendable {
 
     // MARK: - Helpers
 
+    /// The limits that apply now.
+    ///
+    /// The clock alone must never unlock a locked Mac, nor count as the iPhone leaving. Otherwise an
+    /// iPhone lying in the next room could suddenly be close enough, or end the wait after locking by
+    /// hand. So the higher unlock limit and the lower lock limit stay until the Mac is unlocked or the
+    /// iPhone has been away.
+    private mutating func limits(at now: Date) -> (lock: Double, unlock: Double) {
+        let active = config.activeThresholds(at: now, calendar: calendar)
+        if sessionState == .unlocked {
+            heldLimits = nil
+        } else if let last = lastActiveThresholds, last.isScheduledWindow != active.isScheduledWindow {
+            let held = heldLimits ?? (last.lock, last.unlock)
+            heldLimits = (min(held.lock, last.lock), max(held.unlock, last.unlock))
+        }
+        lastActiveThresholds = active
+        guard let held = heldLimits else { return (Double(active.lock), Double(active.unlock)) }
+        return (Double(min(active.lock, held.lock)), Double(max(active.unlock, held.unlock)))
+    }
+
     private var isBluetoothReadyForMonitoring: Bool {
         !isSystemSleeping && bluetoothState == .poweredOn && sessionState != .offConsole && sessionState != .unknown
     }
@@ -726,6 +752,7 @@ public struct ProxLockEngine: Sendable {
             manualLockAwaitingDeparture = false
             requireDepartureBeforeNextUnlock = false
             departureBelowThresholdSince = nil
+            heldLimits = nil
             return
         }
 
@@ -733,6 +760,7 @@ public struct ProxLockEngine: Sendable {
             if now.timeIntervalSince(since) >= config.departureConfirmationSeconds {
                 manualLockAwaitingDeparture = false
                 requireDepartureBeforeNextUnlock = false
+                heldLimits = nil
             }
         } else {
             departureBelowThresholdSince = now
@@ -752,6 +780,7 @@ public struct ProxLockEngine: Sendable {
             departureBelowThresholdSince = nil
             manualLockAwaitingDeparture = false
             requireDepartureBeforeNextUnlock = false
+            heldLimits = nil
         }
     }
 
@@ -775,7 +804,7 @@ public struct ProxLockEngine: Sendable {
             return
         }
 
-        let lockThreshold = Double(config.lockThreshold)
+        let lockThreshold = limits(at: now).lock
         let inBackoffResumeGrace = backoffResumeGraceUntil.map { now < $0 } ?? false
         let isSignalLost = !inBackoffResumeGrace && rssiFilter.isSignalLost(
             at: now,

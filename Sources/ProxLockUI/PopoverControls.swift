@@ -82,7 +82,37 @@ class DrawnButton: NSButton {
     }
 }
 
-/// A 30 by 30 point button in the header.
+/// A filled button for the one thing a message asks for.
+final class FilledButton: DrawnButton {
+    var fillColor: NSColor = .black
+    var textColor: NSColor = .white
+
+    func update(title: String) {
+        self.title = title
+        setAccessibilityLabel(title)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    private var text: NSAttributedString {
+        Self.attributed(title, font: .systemFont(ofSize: 12, weight: .semibold), color: textColor, alignment: .center)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: ceil(text.size().width) + 24, height: 28)
+    }
+
+    override var focusShape: NSBezierPath { NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        fillColor.withAlphaComponent(isHighlighted ? 0.75 : (isHovered ? 0.9 : 1)).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        let height = text.size().height
+        text.draw(in: NSRect(x: 0, y: bounds.midY - height / 2, width: bounds.width, height: ceil(height)))
+    }
+}
+
+/// A square button with a symbol, 30 points wide in the header.
 final class HeaderIconButton: DrawnButton {
     var symbolName: String {
         didSet { needsDisplay = true }
@@ -98,13 +128,16 @@ final class HeaderIconButton: DrawnButton {
         didSet { needsDisplay = true }
     }
 
-    init(symbolName: String, label: String) {
+    private let symbolSize: CGFloat
+
+    init(symbolName: String, label: String, size: CGFloat = 30, symbolSize: CGFloat = 13.5) {
         self.symbolName = symbolName
+        self.symbolSize = symbolSize
         super.init()
         setLabel(label)
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 30),
-            heightAnchor.constraint(equalToConstant: 30)
+            widthAnchor.constraint(equalToConstant: size),
+            heightAnchor.constraint(equalToConstant: size)
         ])
     }
 
@@ -124,7 +157,7 @@ final class HeaderIconButton: DrawnButton {
             NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
         }
         Self.drawSymbol(
-            symbolName, size: 13.5, weight: .medium,
+            symbolName, size: symbolSize, weight: .medium,
             color: isEnabled ? PopoverColor.primaryText : .tertiaryLabelColor,
             centeredAt: NSPoint(x: bounds.midX, y: bounds.midY)
         )

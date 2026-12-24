@@ -7,6 +7,7 @@ import ProxLockUI
 @MainActor
 final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     private let settingsStore: SettingsStore
+    private let signalLearning = SignalLearning()
     private let keychainStore: KeychainPasswordStore
     private let screenInspector: SystemScreenStateInspector
     private let lockController: ScreenLockController
@@ -152,6 +153,14 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
         updater.state
     }
 
+    var learnedSignal: LearnedSignal {
+        signalLearning.learned
+    }
+
+    var dismissedSuggestion: RangeSuggestion? {
+        signalLearning.dismissed
+    }
+
     var isAccessibilityTrusted: Bool {
         screenInspector.isAccessibilityTrusted()
     }
@@ -196,6 +205,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
     private func prepareForUpdateTermination() {
         tickTimer?.invalidate()
         tickTimer = nil
+        signalLearning.save()
         unlockController.abortCurrentAttempt()
         bleMonitor.stop()
 
@@ -236,6 +246,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
 
     func selectDevice(id: UUID?, name: String?) {
         targetSelectionGeneration &+= 1
+        signalLearning.phoneWillChange(from: engine.config.selectedDeviceID, to: id)
         dispatch(.configureDevice(id: id, name: name, at: Date()))
         settingsStore.saveConfig(engine.config)
         bleMonitor.setTargetDeviceID(
@@ -258,6 +269,14 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
 
     func setThresholdDragActive(_ active: Bool) {
         dispatch(.thresholdDragChanged(isActive: active))
+    }
+
+    func dismissSuggestion(_ suggestion: RangeSuggestion) {
+        signalLearning.dismiss(suggestion)
+    }
+
+    func resetLearnedSignal() {
+        signalLearning.reset()
     }
 
     func setPauseMode(until: Date?, active: Bool) {
@@ -398,6 +417,13 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
                 let now = Date()
                 let idle = self.screenInspector.userIdleSeconds()
                 let sessionState = self.screenInspector.currentSessionState()
+                self.signalLearning.observe(
+                    self.engine.snapshot,
+                    sessionState: sessionState,
+                    isDisplayAsleep: self.screenInspector.isMainDisplayAsleep(),
+                    userIdleSeconds: idle,
+                    at: now
+                )
                 self.dispatch(.tick(at: now, userIdleSeconds: idle, sessionState: sessionState))
                 self.updater.tick(at: now)
             }
@@ -439,6 +465,7 @@ final class ProxLockCoordinator: ProxLockPopoverCoordinating {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.signalLearning.save()
                 self?.dispatch(.systemWillSleep(at: Date()))
             }
         }

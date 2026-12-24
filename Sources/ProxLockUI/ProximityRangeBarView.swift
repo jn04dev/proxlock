@@ -24,6 +24,10 @@ final class ProximityRangeBarView: NSView {
     private(set) var unlockThreshold = -65
     private(set) var signal: Double?
     private(set) var zone: RangeZone = .neutral
+    private(set) var suggestion: RangeSuggestion?
+    /// Height from 0 to 1 for each dBm on the bar, from weak to strong.
+    private(set) var signalShape: [Double] = []
+    private var shapeCounts: [Int: Int] = [:]
 
     var onDragBegan: (() -> Void)?
     /// Whole dB moved since the mouse went down, positive towards the desk.
@@ -70,6 +74,26 @@ final class ProximityRangeBarView: NSView {
         }
         updateAccessibility()
         needsDisplay = true
+    }
+
+    /// Marks suggested limits, over the shape of the signal they come from.
+    func showSuggestion(_ suggestion: RangeSuggestion?, counts: [Int: Int]) {
+        guard suggestion != self.suggestion || counts != shapeCounts else { return }
+        self.suggestion = suggestion
+        shapeCounts = counts
+        signalShape = Self.shape(of: counts)
+        needsDisplay = true
+    }
+
+    /// Smooths the counts a little, so a few hours of readings already give a calm curve.
+    static func shape(of counts: [Int: Int]) -> [Double] {
+        let smoothed = LearnedSignal.dbmRange.map { dbm in
+            (-4...4).reduce(0.0) { sum, offset in
+                sum + Double(counts[dbm + offset] ?? 0) * exp(-Double(offset * offset) / 4.5)
+            }
+        }
+        guard let peak = smoothed.max(), peak > 0 else { return [] }
+        return smoothed.map { $0 / peak }
     }
 
     func handle(for part: Part) -> RangeBarPartView {
@@ -135,6 +159,8 @@ final class ProximityRangeBarView: NSView {
             width: bounds.width, height: Self.trackHeight
         )
 
+        drawSignalShape(above: track.midY)
+
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(roundedRect: track, xRadius: Self.trackHeight / 2, yRadius: Self.trackHeight / 2).addClip()
         let segments: [(RangeZone, CGFloat, CGFloat)] = [
@@ -145,6 +171,14 @@ final class ProximityRangeBarView: NSView {
             NSRect(x: from, y: track.minY, width: to - from, height: track.height).fill()
         }
         NSGraphicsContext.restoreGraphicsState()
+
+        if let suggestion {
+            PopoverColor.suggestion.setFill()
+            for limit in [suggestion.suggestedLock, suggestion.suggestedUnlock] {
+                let mark = NSRect(x: x(forDbm: Double(limit)) - 1, y: 0, width: 2, height: 32)
+                NSBezierPath(roundedRect: mark, xRadius: 1, yRadius: 1).fill()
+            }
+        }
 
         guard let signal, let signalText else { return }
         let needleWidth: CGFloat = 2.5
@@ -164,6 +198,20 @@ final class ProximityRangeBarView: NSView {
         ring.stroke()
         let textSize = signalText.size()
         signalText.draw(at: NSPoint(x: pill.midX - textSize.width / 2, y: pill.midY - textSize.height / 2))
+    }
+
+    private func drawSignalShape(above baseline: CGFloat) {
+        guard !signalShape.isEmpty else { return }
+        let height: CGFloat = 19 // stays below the signal's label
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: 0, y: baseline))
+        for (dbm, share) in zip(LearnedSignal.dbmRange, signalShape) {
+            path.line(to: NSPoint(x: x(forDbm: Double(dbm)), y: baseline + height * CGFloat(share)))
+        }
+        path.line(to: NSPoint(x: bounds.width, y: baseline))
+        path.close()
+        PopoverColor.signalShape.setFill()
+        path.fill()
     }
 
     // MARK: Dragging

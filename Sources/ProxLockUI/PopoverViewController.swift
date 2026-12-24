@@ -13,6 +13,9 @@ public protocol ProxLockPopoverCoordinating: AnyObject {
     var isAutoUpdateEnabled: Bool { get }
     var updateState: ProxLockUpdateState { get }
     var pairingState: TargetPairingState { get }
+    var learnedSignal: LearnedSignal { get }
+    /// The last suggestion that was turned down.
+    var dismissedSuggestion: RangeSuggestion? { get }
 
     /// Nearby devices are only looked for while the iPhone picker is on screen.
     func setPickerVisible(_ visible: Bool)
@@ -21,6 +24,8 @@ public protocol ProxLockPopoverCoordinating: AnyObject {
     func updateConfig(_ transform: (inout ProxLockConfig) -> Void)
     /// While a lock or unlock limit is being dragged, the Mac must not lock.
     func setThresholdDragActive(_ active: Bool)
+    func dismissSuggestion(_ suggestion: RangeSuggestion)
+    func resetLearnedSignal()
     func setPauseMode(until: Date?, active: Bool)
     func setLaunchAtLogin(_ enabled: Bool) throws
     func setAutoUpdate(_ enabled: Bool)
@@ -40,7 +45,7 @@ public final class PopoverViewController: NSViewController {
     private static let inset: CGFloat = 18
     static let contentWidth: CGFloat = popoverWidth - inset * 2
 
-    private let coordinator: any ProxLockPopoverCoordinating
+    let coordinator: any ProxLockPopoverCoordinating
 
     public var onPreferredContentSizeChanged: ((NSSize) -> Void)?
 
@@ -58,6 +63,8 @@ public final class PopoverViewController: NSViewController {
     let banner = AttentionBannerView(width: PopoverViewController.contentWidth)
 
     // Range
+    let scheduleControls = ScheduleControlsView(width: PopoverViewController.contentWidth)
+    let suggestionBar = SuggestionBarView()
     let rangeBar = ProximityRangeBarView()
     let lockValueLabel = NSTextField(labelWithString: "")
     let gapValueLabel = NSTextField(labelWithString: "")
@@ -79,6 +86,8 @@ public final class PopoverViewController: NSViewController {
     let passwordRow = SettingsValueRow(title: "Login password")
     let activityGuardSwitch = NSSwitch()
     let manualGuardSwitch = NSSwitch()
+    let scheduleSwitch = NSSwitch()
+    let learnedRow = SettingsValueRow(title: "Learned signal")
     let launchAtLoginSwitch = NSSwitch()
     let autoUpdateSwitch = NSSwitch()
     let versionLabel = NSTextField(labelWithString: "")
@@ -96,8 +105,14 @@ public final class PopoverViewController: NSViewController {
     lazy var showPasswordPrompt: @MainActor () -> Void = { [weak self] in self?.runPasswordPrompt() }
     var showMenu: @MainActor (_ menu: NSMenu, _ row: NSView) -> Void = PopoverViewController.popUp
 
-    /// Limits when the current drag began, and what they become if it is released now.
-    private var thresholdDrag: (start: ProxLockConfig, preview: ProxLockConfig)?
+    /// Replaced in tests, where the time of day matters.
+    var now: @MainActor () -> Date = { Date() }
+
+    var thresholdDrag: ThresholdDrag?
+    /// The limits someone chose to look at. Forgotten when the popover closes.
+    var chosenWindow: LimitsWindow?
+    /// Can be undone until the popover closes.
+    var appliedSuggestion: AppliedSuggestion?
 
     /// Everything that can change the popover's height. The live signal changes several times a second
     /// and must not cause a new layout each time.
@@ -109,6 +124,8 @@ public final class PopoverViewController: NSViewController {
         var isPhonePickerOpen = false
         var isDelaySliderOpen = false
         var phoneCount = 0
+        var isScheduleShown = false
+        var isSuggestionShown = false
     }
 
     private var lastLayoutInputs = LayoutInputs()
@@ -152,7 +169,7 @@ public final class PopoverViewController: NSViewController {
         pauseControl.setAccessibilityLabel("Pause length")
 
         buildSettings()
-        addFullWidth([buildHeader(), pauseControl, banner, buildRange(), settingsStack], to: mainStack)
+        addFullWidth([buildHeader(), pauseControl, banner, scheduleControls, buildRange(), suggestionBar, settingsStack], to: mainStack)
 
         // On first run, Settings opens on the list of iPhones.
         let needsPhone = coordinator.snapshot.config.selectedDeviceID == nil
@@ -266,16 +283,19 @@ public final class PopoverViewController: NSViewController {
         let switches: [(String, String, NSSwitch)] = [
             ("Stay unlocked while I\u{2019}m typing", "Never lock while you type or move the mouse", activityGuardSwitch),
             ("Respect locking by hand", "After you lock the Mac yourself, stay locked until your iPhone leaves and comes back", manualGuardSwitch),
+            ("Different limits by time", "Use other limits on the days and hours you choose", scheduleSwitch),
             ("Open at login", "Start ProxLock when you sign in to your Mac", launchAtLoginSwitch),
             ("Update automatically", "Install new versions while you use your Mac with your iPhone nearby. ProxLock restarts for a moment.", autoUpdateSwitch)
         ]
         let switchRows = switches.map { makeSwitchRow(title: $0.0, help: $0.1, toggle: $0.2) }
 
         addFullWidth(
-            [topLine, phoneRow, phonePicker, delayRow, delaySliderRow, leaveRow, passwordRow] + switchRows + [bottomLine, footer],
+            [topLine, phoneRow, phonePicker, delayRow, delaySliderRow, leaveRow, passwordRow, learnedRow] + switchRows + [bottomLine, footer],
             to: settingsStack
         )
         settingsStack.setCustomSpacing(7, after: topLine)
+        learnedRow.toolTip = "How long ProxLock has watched the signal while you use this Mac, to suggest limits. "
+            + "It keeps only how often each strength was seen, on this Mac."
         settingsStack.setCustomSpacing(6, after: phonePicker)
         settingsStack.setCustomSpacing(8, after: switchRows[switchRows.count - 1])
         settingsStack.setCustomSpacing(10, after: bottomLine)
@@ -325,7 +345,7 @@ public final class PopoverViewController: NSViewController {
 
     private func buildFooter() -> NSView {
         // Only a test bundle has no version of its own.
-        versionLabel.stringValue = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        versionLabel.stringValue = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
         versionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         versionLabel.textColor = PopoverColor.secondaryText
         versionLabel.setAccessibilityLabel("ProxLock version \(versionLabel.stringValue)")
@@ -375,10 +395,7 @@ public final class PopoverViewController: NSViewController {
         phonePicker.onSelect = { [weak self] in self?.selectPhone($0) }
         banner.onAction = { [weak self] in self?.carryOut($0) }
         banner.onHeightChanged = { [weak self] in self?.updatePreferredContentSize() }
-        rangeBar.onDragBegan = { [weak self] in self?.beginThresholdDrag() }
-        rangeBar.onDragMoved = { [weak self] part, delta in self?.previewThresholdDrag(part, by: delta) }
-        rangeBar.onDragEnded = { [weak self] in self?.finishThresholdDrag() }
-        rangeBar.onNudge = { [weak self] part, step in self?.nudge(part, by: step) }
+        wireLimits()
     }
 
     // MARK: - Opening and Closing
@@ -394,6 +411,8 @@ public final class PopoverViewController: NSViewController {
     /// The popover can close with the mouse button still down, so closing it ends a drag too.
     public func popoverDidClose() {
         finishThresholdDrag()
+        chosenWindow = nil
+        appliedSuggestion = nil
         isPopoverOpen = false
         // Opening the popover again must not start a scan nobody asked for.
         isPhonePickerOpen = coordinator.snapshot.config.selectedDeviceID == nil
@@ -443,6 +462,7 @@ public final class PopoverViewController: NSViewController {
         guard isViewLoaded else { return }
         let config = snapshot.config
         renderRange(snapshot)
+        renderSuggestion(snapshot)
 
         let isPaused: Bool
         if case let .paused(until) = snapshot.state {
@@ -471,7 +491,8 @@ public final class PopoverViewController: NSViewController {
         let inputs = LayoutInputs(
             detail: detailLabel.stringValue, isPaused: isPaused, attention: attention,
             isSettingsExpanded: isSettingsExpanded, isPhonePickerOpen: isPhonePickerOpen,
-            isDelaySliderOpen: isDelaySliderOpen, phoneCount: phonePicker.rows.count
+            isDelaySliderOpen: isDelaySliderOpen, phoneCount: phonePicker.rows.count,
+            isScheduleShown: !scheduleControls.isHidden, isSuggestionShown: !suggestionBar.isHidden
         )
         if inputs != lastLayoutInputs {
             lastLayoutInputs = inputs
@@ -480,9 +501,13 @@ public final class PopoverViewController: NSViewController {
     }
 
     /// Everything that depends on the limits. During a drag these are the previewed ones.
-    private func renderRange(_ snapshot: ProxLockSnapshot) {
+    ///
+    /// The headline follows the limits that apply now. The bar shows the chosen ones, and stays without
+    /// a live colour while those don't apply.
+    func renderRange(_ snapshot: ProxLockSnapshot) {
         let config = thresholdDrag?.preview ?? snapshot.config
-        let status = PopoverStatus.describe(snapshot, config: config, isAdjustingLimits: thresholdDrag != nil)
+        let now = now()
+        let status = PopoverStatus.describe(snapshot, config: config, isAdjustingLimits: thresholdDrag != nil, now: now)
         statusDot.zone = status.zone
         wash.zone = status.zone
         headlineLabel.stringValue = status.headline
@@ -490,15 +515,20 @@ public final class PopoverViewController: NSViewController {
         detailLabel.stringValue = status.detail
         detailLabel.toolTip = config.selectedDeviceName
 
+        let shown = shownWindow
+        let active = config.activeWindow(at: now)
+        let limits = config.limits(in: shown)
+        scheduleControls.isHidden = !config.scheduleEnabled || isPhonePickerOpen // room for the list on a small screen
+        scheduleControls.update(config: config, shown: shown, active: active)
         rangeBar.update(
-            lockThreshold: config.lockThreshold,
-            unlockThreshold: config.unlockThreshold,
+            lockThreshold: limits.lock,
+            unlockThreshold: limits.unlock,
             signal: config.selectedDeviceID == nil ? nil : snapshot.smoothedRssi,
-            zone: status.zone
+            zone: shown == active ? status.zone : .neutral
         )
-        lockValueLabel.stringValue = SignalText.dbm(config.lockThreshold)
-        gapValueLabel.stringValue = "\(config.unlockThreshold - config.lockThreshold) dB"
-        unlockValueLabel.stringValue = SignalText.dbm(config.unlockThreshold)
+        lockValueLabel.stringValue = SignalText.dbm(limits.lock)
+        gapValueLabel.stringValue = "\(limits.unlock - limits.lock) dB"
+        unlockValueLabel.stringValue = SignalText.dbm(limits.unlock)
 
         if let raw = snapshot.rawRssi, let smoothed = snapshot.smoothedRssi {
             let guarded = snapshot.isActivitySuppressed ? ". Staying unlocked while you use your Mac." : ""
@@ -527,6 +557,9 @@ public final class PopoverViewController: NSViewController {
         passwordRow.value = coordinator.hasSavedPassword ? "Saved" : "Not set"
         activityGuardSwitch.state = config.activityGuardEnabled ? .on : .off
         manualGuardSwitch.state = config.manualLockGuardEnabled ? .on : .off
+        scheduleSwitch.state = config.scheduleEnabled ? .on : .off
+        learnedRow.isHidden = isPhonePickerOpen
+        learnedRow.value = SignalText.duration(coordinator.learnedSignal.activeSeconds)
         launchAtLoginSwitch.state = coordinator.isLaunchAtLoginEnabled ? .on : .off
         autoUpdateSwitch.state = coordinator.isAutoUpdateEnabled ? .on : .off
     }
@@ -617,55 +650,6 @@ public final class PopoverViewController: NSViewController {
         }
     }
 
-    // MARK: - Limits
-
-    private func beginThresholdDrag() {
-        let config = coordinator.snapshot.config
-        thresholdDrag = (config, config)
-        coordinator.setThresholdDragActive(true)
-    }
-
-    /// Always worked out from the limits the drag began with, so dragging one limit past the other and
-    /// back leaves the other where it was.
-    private func previewThresholdDrag(_ part: ProximityRangeBarView.Part, by delta: Int) {
-        guard let start = thresholdDrag?.start else { return }
-        var preview = start
-        Self.move(part, by: delta, in: &preview)
-        thresholdDrag = (start, preview)
-        renderRange(coordinator.snapshot)
-    }
-
-    /// Saves the previewed limits first, so locking resumes on the new ones.
-    func finishThresholdDrag() {
-        rangeBar.cancelDrag()
-        if let (start, preview) = thresholdDrag {
-            thresholdDrag = nil
-            if preview != start {
-                coordinator.updateConfig {
-                    $0.setLockThreshold(preview.lockThreshold)
-                    $0.setUnlockThreshold(preview.unlockThreshold)
-                }
-            }
-        }
-        coordinator.setThresholdDragActive(false)
-        render(snapshot: coordinator.snapshot)
-    }
-
-    /// Arrow keys and VoiceOver change a limit directly.
-    private func nudge(_ part: ProximityRangeBarView.Part, by step: Int) {
-        guard thresholdDrag == nil else { return }
-        coordinator.updateConfig { Self.move(part, by: step, in: &$0) }
-        render(snapshot: coordinator.snapshot)
-    }
-
-    private static func move(_ part: ProximityRangeBarView.Part, by delta: Int, in config: inout ProxLockConfig) {
-        switch part {
-        case .lock: config.setLockThreshold(config.lockThreshold + delta)
-        case .unlock: config.setUnlockThreshold(config.unlockThreshold + delta)
-        case .gap: config.shiftThresholds(by: delta)
-        }
-    }
-
     // MARK: - Actions
 
     @objc private func togglePause() {
@@ -694,11 +678,13 @@ public final class PopoverViewController: NSViewController {
     }
 
     @objc private func forgetPhone() {
+        appliedSuggestion = nil
         coordinator.selectDevice(id: nil, name: nil)
         render(snapshot: coordinator.snapshot)
     }
 
     private func selectPhone(_ entry: PhonePickerView.Entry) {
+        appliedSuggestion = nil
         coordinator.selectDevice(id: entry.id, name: entry.name)
         setPhonePickerOpen(false)
     }
@@ -853,8 +839,13 @@ public final class PopoverViewController: NSViewController {
         alert.runModal()
     }
 
-    /// Opens a menu under the right end of its row, where the value is.
+    /// Opens a menu under the right end of its row, where the value is. The long list of times opens
+    /// with the current one over the button instead.
     private static func popUp(_ menu: NSMenu, from row: NSView) {
+        if row is TimeButton {
+            menu.popUp(positioning: menu.items.first { $0.state == .on }, at: NSPoint(x: 0, y: row.isFlipped ? 0 : row.bounds.maxY), in: row)
+            return
+        }
         let x = max(0, row.bounds.maxX - menu.size.width)
         menu.popUp(positioning: nil, at: NSPoint(x: x, y: row.isFlipped ? row.bounds.maxY : 0), in: row)
     }

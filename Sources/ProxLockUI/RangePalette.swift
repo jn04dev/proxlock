@@ -139,5 +139,8 @@ enum PopoverColor {
     static var controlHover: NSColor { .adaptive(0x000000, 0xFFFFFF, lightAlpha: 0.05, darkAlpha: 0.07) }
     static var controlOn: NSColor { .adaptive(0x000000, 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.13) }
     static var controlPressed: NSColor { .adaptive(0x000000, 0xFFFFFF, lightAlpha: 0.15, darkAlpha: 0.20) }
+    /// Marks for suggested limits, and the shape of the learned signal behind the bar.
+    static var suggestion: NSColor { .adaptive(0xC26A00, 0xFFB454) }
+    static var signalShape: NSColor { .adaptive(0x3F6EA8, 0x7FB0F0, lightAlpha: 0.24, darkAlpha: 0.32) }
     static var inset: NSColor { .adaptive(0x000000, 0xFFFFFF, lightAlpha: 0.04, darkAlpha: 0.055) }
 }

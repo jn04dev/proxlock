@@ -94,16 +94,16 @@ struct PopoverLayoutTests {
         }
         let compact = popover.layout()
         popover.vc.settingsButton.performClick(nil)
-        Self.expectCleanLayout(popover, heights: 440...540, "settings")
+        Self.expectCleanLayout(popover, heights: 510...610, "settings")
         let settings = popover.layout()
 
         popover.vc.phoneRow.performClick(nil)
-        Self.expectCleanLayout(popover, heights: 580...740, "picker")
+        Self.expectCleanLayout(popover, heights: 620...780, "picker")
         popover.vc.phoneRow.performClick(nil)
         #expect(popover.layout() == settings)
 
         popover.vc.delayRow.performClick(nil)
-        Self.expectCleanLayout(popover, heights: 470...570, "delay")
+        Self.expectCleanLayout(popover, heights: 540...640, "delay")
         popover.vc.settingsButton.performClick(nil)
         #expect(popover.layout() == compact)
     }
@@ -118,7 +118,36 @@ struct PopoverLayoutTests {
         #expect(popover.vc.isPhonePickerOpen)
         #expect(!popover.vc.phonePicker.emptyLabel.isHidden)
         #expect(!popover.vc.pauseButton.isEnabled)
-        Self.expectCleanLayout(popover, heights: 560...760, "first run")
+        Self.expectCleanLayout(popover, heights: 600...790, "first run")
+    }
+
+    @Test("Schedule, suggestion and Undo fit in every combination", arguments: [false, true], [false, true])
+    func scheduleAndSuggestion(hasSchedule: Bool, isSettingsOpen: Bool) {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let snapshot = ProxLockSnapshot.sample(phone: Self.longName, rssi: -48)
+            let popover = PopoverHarness(hasSchedule ? snapshot.scheduled() : snapshot, appearance: appearance, now: .monday(12)) {
+                $0.learnedSignal = .desk
+                $0.discoveredDevices = (1...9).map { .sample("\(Self.longName) \($0)", rssi: -60 - $0) }
+            }
+            popover.vc.setSettingsExpanded(isSettingsOpen)
+            let bar = popover.vc.suggestionBar
+            for title in ["Use", "Undo"] {
+                #expect(bar.actionButton.title == title)
+                Self.expectCleanLayout(popover, heights: 210...740, title)
+                for label in [bar.titleLabel, bar.subtitleLabel] where !label.isHidden {
+                    #expect(label.bounds.width >= label.intrinsicContentSize.width - 0.5, "\(label.stringValue) is cut off")
+                }
+                if title == "Use" { bar.actionButton.performClick(nil) }
+            }
+            if isSettingsOpen {
+                popover.vc.setPhonePickerOpen(true)
+                Self.expectCleanLayout(popover, heights: 620...820, "picker")
+            }
+            popover.coordinator.isAccessibilityTrusted = false
+            let config = popover.coordinator.snapshot.config
+            popover.render(popover.coordinator.snapshot.with(state: .paused(until: nil), config: config))
+            Self.expectCleanLayout(popover, heights: 210...860, "paused with a message")
+        }
     }
 
     @Test("The footer has room for every update state")
@@ -144,7 +173,7 @@ struct PopoverLayoutTests {
             popover.coordinator.updateState = state
             popover.render()
             #expect(popover.vc.updateButton.title == title)
-            Self.expectCleanLayout(popover, heights: 440...640, title)
+            Self.expectCleanLayout(popover, heights: 510...710, title)
         }
     }
 
@@ -182,6 +211,21 @@ struct PopoverLayoutTests {
                 ]
                 picker($0)
             }),
+            ("schedule", .sample(rssi: -58).scheduled(), { _ in }),
+            ("schedule-other", .sample(rssi: -58).scheduled(), {
+                $0.vc.scheduleControls.onSelectWindow?(.normal)
+            }),
+            ("suggested", .sample(rssi: -48), { $0.coordinator.learnedSignal = .desk }),
+            ("undo", .sample(rssi: -48), {
+                $0.coordinator.learnedSignal = .desk
+                $0.render()
+                $0.vc.suggestionBar.actionButton.performClick(nil)
+            }),
+            ("settings-v021", .sample(rssi: -58).scheduled(), {
+                $0.coordinator.learnedSignal = .desk
+                $0.coordinator.dismissedSuggestion = RangeSuggestion(suggestedLock: -66, suggestedUnlock: -60)
+                settings($0)
+            }),
             ("first-run", .sample(.unconfigured, phone: nil, rssi: nil), {
                 $0.coordinator.isAccessibilityTrusted = false
                 $0.coordinator.hasSavedPassword = false
@@ -195,7 +239,7 @@ struct PopoverLayoutTests {
         var images: Set<Data> = []
         for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             for (name, snapshot, setUp) in states {
-                let popover = PopoverHarness(snapshot, appearance: appearance)
+                let popover = PopoverHarness(snapshot, appearance: appearance, now: .monday(12))
                 setUp(popover)
                 popover.render()
                 let png = try popover.png()

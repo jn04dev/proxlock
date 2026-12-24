@@ -20,6 +20,10 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
     public static let departureConfirmationRange: ClosedRange<TimeInterval> = 0.0 ... 30.0
     public static let maxConsecutiveFailedUnlockRange: ClosedRange<Int> = 1 ... 5
     public static let emaAlphaRange: ClosedRange<Double> = 0.05 ... 1.0
+    public static let minuteOfDayRange: ClosedRange<Int> = 0 ... 1439
+    public static let defaultScheduleDays: Set<Int> = [1, 2, 3, 4, 5]
+    public static let defaultScheduleStartMinutes = 9 * 60
+    public static let defaultScheduleEndMinutes = 17 * 60 + 30
 
     public private(set) var schemaVersion: Int
     public private(set) var lockThreshold: Int
@@ -44,6 +48,30 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
     }
     public var selectedDeviceName: String?
     public private(set) var bondedDeviceID: UUID?
+
+    /// Whether other limits apply on the chosen days and hours.
+    public private(set) var scheduleEnabled: Bool
+    /// ISO weekdays, 1 is Monday and 7 is Sunday.
+    public private(set) var scheduleDays: Set<Int>
+    /// Minutes after midnight.
+    public private(set) var scheduleStartMinutes: Int
+    public private(set) var scheduleEndMinutes: Int
+    /// Empty until the schedule is first turned on, which starts it off with the normal limits.
+    private var savedScheduleLock: Int?
+    private var savedScheduleUnlock: Int?
+
+    public var scheduleLockThreshold: Int { savedScheduleLock ?? lockThreshold }
+    public var scheduleUnlockThreshold: Int { savedScheduleUnlock ?? unlockThreshold }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, lockThreshold, unlockThreshold, lockDelaySeconds, signalLossTimeoutSeconds
+        case activityGuardEnabled, activityGuardWindowSeconds, manualLockGuardEnabled, walkAwayAction
+        case unlockCooldownSeconds, unlockAttemptTimeoutSeconds, departureConfirmationSeconds
+        case maxConsecutiveFailedUnlockAttempts, emaAlpha, selectedDeviceID, selectedDeviceName, bondedDeviceID
+        case scheduleEnabled, scheduleDays, scheduleStartMinutes, scheduleEndMinutes
+        case savedScheduleLock = "scheduleLockThreshold"
+        case savedScheduleUnlock = "scheduleUnlockThreshold"
+    }
 
     public var isSelectedDeviceBonded: Bool {
         selectedDeviceID != nil && bondedDeviceID == selectedDeviceID
@@ -74,15 +102,19 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
         emaAlpha: Double = 0.35,
         selectedDeviceID: UUID? = nil,
         selectedDeviceName: String? = nil,
-        bondedDeviceID: UUID? = nil
+        bondedDeviceID: UUID? = nil,
+        scheduleEnabled: Bool = false,
+        scheduleDays: Set<Int> = ProxLockConfig.defaultScheduleDays,
+        scheduleStartMinutes: Int = ProxLockConfig.defaultScheduleStartMinutes,
+        scheduleEndMinutes: Int = ProxLockConfig.defaultScheduleEndMinutes,
+        scheduleLockThreshold: Int? = nil,
+        scheduleUnlockThreshold: Int? = nil
     ) {
-        let clampedLock = Self.clamp(lockThreshold, to: Self.lockThresholdRange)
-        let clampedUnlock = Self.clamp(unlockThreshold, to: Self.unlockThresholdRange)
-        let (safeLock, safeUnlock) = Self.enforceHysteresis(lock: clampedLock, unlock: clampedUnlock, preferLock: true)
+        let limits = ProxLockLimits(lock: lockThreshold, unlock: unlockThreshold)
 
         self.schemaVersion = max(1, schemaVersion)
-        self.lockThreshold = safeLock
-        self.unlockThreshold = safeUnlock
+        self.lockThreshold = limits.lock
+        self.unlockThreshold = limits.unlock
         self.lockDelaySeconds = Self.clamp(lockDelaySeconds, to: Self.lockDelayRange)
         self.signalLossTimeoutSeconds = Self.clamp(signalLossTimeoutSeconds, to: Self.signalLossTimeoutRange)
         self.activityGuardEnabled = activityGuardEnabled
@@ -100,6 +132,17 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
         self.selectedDeviceID = selectedDeviceID
         self.selectedDeviceName = selectedDeviceName
         self.bondedDeviceID = (selectedDeviceID != nil && bondedDeviceID == selectedDeviceID) ? bondedDeviceID : nil
+
+        self.scheduleEnabled = scheduleEnabled
+        self.scheduleDays = scheduleDays.filter { (1...7).contains($0) }
+        self.scheduleStartMinutes = Self.clamp(scheduleStartMinutes, to: Self.minuteOfDayRange)
+        self.scheduleEndMinutes = Self.clamp(scheduleEndMinutes, to: Self.minuteOfDayRange)
+        if scheduleEnabled || scheduleLockThreshold != nil || scheduleUnlockThreshold != nil {
+            setLimits(
+                ProxLockLimits(lock: scheduleLockThreshold ?? limits.lock, unlock: scheduleUnlockThreshold ?? limits.unlock),
+                in: .scheduled
+            )
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,6 +167,12 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
         let deviceID = try c.decodeIfPresent(UUID.self, forKey: .selectedDeviceID)
         let deviceName = try c.decodeIfPresent(String.self, forKey: .selectedDeviceName)
         let bondedID = try c.decodeIfPresent(UUID.self, forKey: .bondedDeviceID)
+        let scheduleOn = try c.decodeIfPresent(Bool.self, forKey: .scheduleEnabled) ?? false
+        let scheduleDays = try c.decodeIfPresent(Set<Int>.self, forKey: .scheduleDays) ?? Self.defaultScheduleDays
+        let scheduleStart = try c.decodeIfPresent(Int.self, forKey: .scheduleStartMinutes) ?? Self.defaultScheduleStartMinutes
+        let scheduleEnd = try c.decodeIfPresent(Int.self, forKey: .scheduleEndMinutes) ?? Self.defaultScheduleEndMinutes
+        let scheduleLock = try c.decodeIfPresent(Int.self, forKey: .savedScheduleLock)
+        let scheduleUnlock = try c.decodeIfPresent(Int.self, forKey: .savedScheduleUnlock)
 
         self.init(
             schemaVersion: Self.currentSchemaVersion,
@@ -142,38 +191,64 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
             emaAlpha: alpha,
             selectedDeviceID: deviceID,
             selectedDeviceName: deviceName,
-            bondedDeviceID: bondedID
+            bondedDeviceID: bondedID,
+            scheduleEnabled: scheduleOn,
+            scheduleDays: scheduleDays,
+            scheduleStartMinutes: scheduleStart,
+            scheduleEndMinutes: scheduleEnd,
+            scheduleLockThreshold: scheduleLock,
+            scheduleUnlockThreshold: scheduleUnlock
         )
     }
 
     public mutating func setLockThreshold(_ value: Int) {
-        let clamped = Self.clamp(value, to: Self.lockThresholdRange)
-        let (safeLock, safeUnlock) = Self.enforceHysteresis(lock: clamped, unlock: unlockThreshold, preferLock: true)
-        lockThreshold = safeLock
-        unlockThreshold = safeUnlock
+        var limits = limits(in: .normal)
+        limits.setLock(value)
+        setLimits(limits, in: .normal)
     }
 
     public mutating func setUnlockThreshold(_ value: Int) {
-        let clamped = Self.clamp(value, to: Self.unlockThresholdRange)
-        let (safeLock, safeUnlock) = Self.enforceHysteresis(lock: lockThreshold, unlock: clamped, preferLock: false)
-        lockThreshold = safeLock
-        unlockThreshold = safeUnlock
+        var limits = limits(in: .normal)
+        limits.setUnlock(value)
+        setLimits(limits, in: .normal)
     }
 
-    /// Moves both limits together. Stops where the first of them reaches the end of its range, so
-    /// their distance never changes.
+    /// Moves both normal limits together and keeps their distance.
     public mutating func shiftThresholds(by delta: Int) {
-        let lowest = max(
-            Self.lockThresholdRange.lowerBound - lockThreshold,
-            Self.unlockThresholdRange.lowerBound - unlockThreshold
-        )
-        let highest = min(
-            Self.lockThresholdRange.upperBound - lockThreshold,
-            Self.unlockThresholdRange.upperBound - unlockThreshold
-        )
-        let shift = Self.clamp(delta, to: lowest ... highest)
-        lockThreshold += shift
-        unlockThreshold += shift
+        var limits = limits(in: .normal)
+        limits.shift(by: delta)
+        setLimits(limits, in: .normal)
+    }
+
+    public mutating func setLimits(_ limits: ProxLockLimits, in window: LimitsWindow) {
+        switch window {
+        case .normal:
+            lockThreshold = limits.lock
+            unlockThreshold = limits.unlock
+        case .scheduled:
+            savedScheduleLock = limits.lock
+            savedScheduleUnlock = limits.unlock
+        }
+    }
+
+    /// Turning the schedule on for the first time copies the normal limits, so nothing changes until
+    /// one of the two is moved. Turning it off keeps its limits for the next time.
+    public mutating func setScheduleEnabled(_ enabled: Bool) {
+        if enabled { setLimits(limits(in: .scheduled), in: .scheduled) }
+        scheduleEnabled = enabled
+    }
+
+    public mutating func setScheduleDay(_ day: Int, included: Bool) {
+        guard (1...7).contains(day) else { return }
+        if included { scheduleDays.insert(day) } else { scheduleDays.remove(day) }
+    }
+
+    public mutating func setScheduleStartMinutes(_ value: Int) {
+        scheduleStartMinutes = Self.clamp(value, to: Self.minuteOfDayRange)
+    }
+
+    public mutating func setScheduleEndMinutes(_ value: Int) {
+        scheduleEndMinutes = Self.clamp(value, to: Self.minuteOfDayRange)
     }
 
     public mutating func setLockDelaySeconds(_ value: TimeInterval) {
@@ -206,26 +281,6 @@ public struct ProxLockConfig: Codable, Equatable, Sendable {
 
     public mutating func setEmaAlpha(_ value: Double) {
         emaAlpha = Self.clamp(value, to: Self.emaAlphaRange)
-    }
-
-    private static func enforceHysteresis(lock: Int, unlock: Int, preferLock: Bool) -> (Int, Int) {
-        var safeLock = clamp(lock, to: lockThresholdRange)
-        var safeUnlock = clamp(unlock, to: unlockThresholdRange)
-
-        if safeUnlock < safeLock + minimumHysteresisGap {
-            if preferLock {
-                safeUnlock = clamp(safeLock + minimumHysteresisGap, to: unlockThresholdRange)
-                if safeUnlock < safeLock + minimumHysteresisGap {
-                    safeLock = safeUnlock - minimumHysteresisGap
-                }
-            } else {
-                safeLock = clamp(safeUnlock - minimumHysteresisGap, to: lockThresholdRange)
-                if safeUnlock < safeLock + minimumHysteresisGap {
-                    safeUnlock = safeLock + minimumHysteresisGap
-                }
-            }
-        }
-        return (safeLock, safeUnlock)
     }
 
     private static func clamp<T: Comparable>(_ value: T, to range: ClosedRange<T>) -> T {

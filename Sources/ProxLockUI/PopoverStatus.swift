@@ -4,7 +4,17 @@ import ProxLockCore
 /// Signal strengths as shown on screen, with a real minus sign.
 enum SignalText {
     static func dbm(_ value: Int) -> String {
-        "\(value < 0 ? "\u{2212}" : "")\(abs(value)) dBm"
+        "\(number(value)) dBm"
+    }
+
+    static func number(_ value: Int) -> String {
+        "\(value < 0 ? "\u{2212}" : "")\(abs(value))"
+    }
+
+    static func duration(_ seconds: TimeInterval) -> String {
+        let minutes = Int(seconds / 60)
+        if minutes < 1 { return "Nothing yet" }
+        return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h \(minutes % 60) min"
     }
 
     static func seconds(_ value: Int) -> String {
@@ -19,7 +29,7 @@ struct PopoverStatus: Equatable {
     let detail: String
 
     /// - Parameters:
-    ///   - config: The limits to judge by. During a drag these are the previewed ones.
+    ///   - config: Its limits for this moment decide the colour. During a drag these are the previewed ones.
     ///   - isAdjustingLimits: ProxLock doesn't lock during a drag, so no countdown is shown then.
     static func describe(
         _ snapshot: ProxLockSnapshot,
@@ -29,11 +39,12 @@ struct PopoverStatus: Equatable {
     ) -> PopoverStatus {
         let rssi = snapshot.smoothedRssi
         let phone = shortName(config.selectedDeviceName)
+        let limits = config.activeThresholds(at: now)
         let zone = RangeZone.classify(
             state: snapshot.state,
             rssi: rssi,
-            lockThreshold: config.lockThreshold,
-            unlockThreshold: config.unlockThreshold
+            lockThreshold: limits.lock,
+            unlockThreshold: limits.unlock
         )
 
         if case .unconfigured = snapshot.state {
@@ -51,7 +62,7 @@ struct PopoverStatus: Equatable {
         }
 
         if isAdjustingLimits {
-            return adjusting(state: snapshot.state, rssi: rssi, config: config, phone: phone)
+            return adjusting(state: snapshot.state, rssi: rssi, limits: (limits.lock, limits.unlock), phone: phone)
         }
 
         switch snapshot.state {
@@ -127,14 +138,14 @@ struct PopoverStatus: Equatable {
 
     /// The headline follows the limits under the pointer. The line below it stays one line long, so the
     /// bar doesn't move away while it is being dragged.
-    private static func adjusting(state: ProxLockState, rssi: Double?, config: ProxLockConfig, phone: String) -> PopoverStatus {
+    private static func adjusting(state: ProxLockState, rssi: Double?, limits: (lock: Int, unlock: Int), phone: String) -> PopoverStatus {
         let isCountingDown: Bool
         if case .awayGrace = state { isCountingDown = true } else { isCountingDown = false }
         let zone = RangeZone.classify(
             state: isCountingDown && rssi != nil ? .presentUnlocked : state,
             rssi: rssi,
-            lockThreshold: config.lockThreshold,
-            unlockThreshold: config.unlockThreshold
+            lockThreshold: limits.lock,
+            unlockThreshold: limits.unlock
         )
         let headline: String
         switch zone {
